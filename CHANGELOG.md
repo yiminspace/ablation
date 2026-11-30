@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v0.10.5 (2026-11-30)
+
+### Bug Fixes
+
+- Clarify unchanged translation diffs ([#29](https://github.com/yiminspace/ablation/pull/29),
+  [`7d4e3ca`](https://github.com/yiminspace/ablation/commit/7d4e3cac9db97a90eb6ae8e15dc11f9739e28e9f))
+
+- 修复翻译差异提示和两侧译文混用 ([#29](https://github.com/yiminspace/ablation/pull/29),
+  [`7d4e3ca`](https://github.com/yiminspace/ablation/commit/7d4e3cac9db97a90eb6ae8e15dc11f9739e28e9f))
+
+### Chores
+
+- Add uv lockfile ([#29](https://github.com/yiminspace/ablation/pull/29),
+  [`7d4e3ca`](https://github.com/yiminspace/ablation/commit/7d4e3cac9db97a90eb6ae8e15dc11f9739e28e9f))
+
+- Add uv lockfile ([#27](https://github.com/yiminspace/ablation/pull/27),
+  [`e1038dd`](https://github.com/yiminspace/ablation/commit/e1038ddf24ed1396349eddf4e1e983a469330f8a))
+
+
 ## v0.10.4 (2026-11-26)
 
 ### Bug Fixes
