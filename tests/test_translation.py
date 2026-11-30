@@ -71,6 +71,30 @@ class TranslationTests(unittest.TestCase):
         removed = changed_rows(split_diff('remove\nkeep', 'keep'))
         self.assertEqual(removed[0]['after'], '')
 
+    def test_identical_cached_pair_is_retranslated_with_isolated_sources(self):
+        path, session = self.translation.context(self.eid, **self.selection)
+        changed = next(row for row in session["rows"] if row["before"] and row["after"])
+        atomic_json(path, {"translations": [{"id": changed["id"], "before": "相同", "after": "相同"}]})
+        requests = []
+
+        def translate(request, *args, **kwargs):
+            rows = json.loads(request["messages"][1]["content"])["rows"]
+            requests.append(rows)
+            response = self.translated(request, *args, **kwargs)
+            if len(requests) == 1:
+                message = response["response"]["choices"][0]["message"]
+                message["content"] = message["content"].replace(json.dumps("新版译文"), json.dumps("旧版译文"))
+            return response
+
+        with patch("ablation_workbench.translation.replay_request", side_effect=translate):
+            result = self.translation.run(self.eid, **self.options())
+            self.translation.run(self.eid, **self.options())
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[1][0]["after"], "")
+        self.assertEqual(requests[2][0]["before"], "")
+        row = next(row for row in result["translations"] if row["id"] == changed["id"])
+        self.assertEqual((row["before"], row["after"]), ("旧版译文", "新版译文"))
+
     def test_cache_survives_restart_and_reuses_completed_translation(self):
         with patch('ablation_workbench.translation.replay_request', side_effect=self.translated) as transport:
             saved = self.translation.run(self.eid, **self.options())

@@ -104,6 +104,12 @@ def has_untranslated_prose(original: dict, translation: dict) -> bool:
     return False
 
 
+def needs_separate_translation(source: dict, row: dict) -> bool:
+    return (source["before"].strip() != source["after"].strip()
+            and bool(row["before"]) and row["before"] == row["after"]
+            and not row.get("translated_separately"))
+
+
 def translated_rows(text: str, source: list[dict]) -> list[dict]:
     if text.startswith("```") and text.endswith("```"):
         text = "\n".join(text.splitlines()[1:-1]).strip()
@@ -205,7 +211,8 @@ class Translation:
         saved = load_json(path) if path.exists() else {}
         source_by_id = {row["id"]: row for row in rows}
         translations = [row for row in saved.get("translations", [])
-                        if row["id"] in source_by_id and not has_untranslated_prose(source_by_id[row["id"]], row)]
+                        if row["id"] in source_by_id and not has_untranslated_prose(source_by_id[row["id"]], row)
+                        and not needs_separate_translation(source_by_id[row["id"]], row)]
         with self.lock:
             progress = copy.deepcopy(self.active.get(fingerprint, {}))
         return path, {"id": fingerprint, "rows": rows, "translations": translations,
@@ -215,6 +222,17 @@ class Translation:
         return self.context(experiment_id, **selection)[1]
 
     def _task(self, task, settings, config, credential, on_text):
+        translations = self._request(task, settings, config, credential, on_text)
+        for source, row in zip(task["rows"], translations):
+            if needs_separate_translation(source, row):
+                for side, other in (("before", "after"), ("after", "before")):
+                    isolated = {**source, other: ""}
+                    result = self._request({"rows": [isolated]}, settings, config, credential, lambda rows: None)
+                    row[side] = result[0][side]
+                row["translated_separately"] = True
+        return translations
+
+    def _request(self, task, settings, config, credential, on_text):
         secrets = configured_secrets(config)
         token = credential()
         if token:
