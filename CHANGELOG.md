@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.10.6 (2026-12-02)
+
+### Bug Fixes
+
+- 修复翻译缓存中的歧义差异 ([#30](https://github.com/yiminspace/ablation/pull/30),
+  [`e681d1c`](https://github.com/yiminspace/ablation/commit/e681d1c60b974c3a9e9246c107a6f09dd94cab39))
+
+
 ## v0.10.5 (2026-11-30)
 
 ### Bug Fixes
