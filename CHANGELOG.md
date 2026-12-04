@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.11.0 (2026-12-04)
+
+### Features
+
+- Support experiment labels, subpath mounting, summary API and run deep links
+  ([#31](https://github.com/yiminspace/ablation/pull/31),
+  [`0a71a6e`](https://github.com/yiminspace/ablation/commit/0a71a6e003b25c3589841d5c36f66ecaa3c2032c))
+
+
 ## v0.10.6 (2026-12-02)
 
 ### Bug Fixes
