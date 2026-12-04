@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import __version__
-from .models import MAX_CALLS, MAX_REPEATS, SCHEMA_VERSION, apply_patch, canonical, digest, new_id, timestamp, validate_checks, validate_id
+from .models import MAX_CALLS, MAX_REPEATS, SCHEMA_VERSION, apply_patch, canonical, digest, new_id, timestamp, validate_checks, validate_id, validate_labels
 from .replay import endpoint_for, evaluate_checks, replay_request
 from .sources import configured_secrets, env_value, normalize_source, profile_for, redact, validate_request
 from .storage import Store, atomic_json, load_json
@@ -199,6 +199,23 @@ class Workbench:
                 self.store.save(current)
             return current
 
+    @staticmethod
+    def _experiment_updated_at(experiment: dict) -> str:
+        stamps = [experiment.get("updated_at"), experiment.get("created_at")]
+        for item in experiment.get("candidates", []):
+            stamps.append(item.get("created_at"))
+        for item in experiment.get("scenarios", []):
+            stamps.append(item.get("created_at"))
+        for run in experiment.get("runs", []):
+            stamps.append(run.get("completed_at"))
+            stamps.append(run.get("created_at"))
+        for review in experiment.get("reviews", []):
+            stamps.append(review.get("created_at"))
+            for reply in review.get("replies", []):
+                stamps.append(reply.get("created_at"))
+        valid = [ts for ts in stamps if isinstance(ts, str) and ts]
+        return max(valid) if valid else experiment["created_at"]
+
     def experiment_summary(self, experiment_id: str) -> dict:
         from .runner import _alive
 
@@ -210,15 +227,91 @@ class Workbench:
 
         experiment = self.get(experiment_id)
         summary = {key: experiment[key] for key in ("schema_version", "id", "title", "created_at", "revision")}
+        summary["updated_at"] = self._experiment_updated_at(experiment)
+        summary["labels"] = dict(experiment.get("labels") or {})
         summary["source"] = {key: value for key, value in experiment["source"].items() if key != "evidence"}
         summary["candidate_count"] = len(experiment["candidates"])
-        summary["run_count"] = len(experiment["runs"])
+        runs = experiment["runs"]
+        summary["run_count"] = len(runs)
+        summary["passed_run_count"] = sum(1 for run in runs if run.get("status") == "completed" and run.get("passed") is True)
+        summary["failed_run_count"] = sum(
+            1 for run in runs if run.get("status") in {"error", "failed", "interrupted"} or run.get("passed") is False
+        )
+        summary["active_run_count"] = sum(1 for run in runs if run.get("status") in {"queued", "running", "cancelling"})
         self.store.cache_summary(path, version, summary, self._running_owners(experiment))
         return summary
 
-    def list_experiments(self) -> list[dict]:
+    def list_experiments(self, *, labels: dict[str, str] | None = None) -> list[dict]:
+        required = validate_labels(labels) if labels else {}
         result = [self.experiment_summary(path.parent.name) for path in self.store.root.glob("*/experiment.json")]
+        if required:
+            result = [
+                item for item in result
+                if all((item.get("labels") or {}).get(k) == v for k, v in required.items())
+            ]
         return sorted(result, key=lambda item: item["created_at"], reverse=True)
+
+    def summaries(
+        self,
+        *,
+        case_ids: list[str] | None = None,
+        tickets: list[str] | None = None,
+        experiments: list[str] | None = None,
+        extra_labels: dict[str, list[str]] | None = None,
+    ) -> list[dict]:
+        case_set = {v for v in (case_ids or []) if v}
+        ticket_set = {v for v in (tickets or []) if v}
+        exp_set = {v for v in (experiments or []) if v}
+        extra = {k: {v for v in vals if v} for k, vals in (extra_labels or {}).items() if any(vals)}
+        has_filter = bool(case_set or ticket_set or exp_set or extra)
+        cards: list[dict] = []
+        for item in self.list_experiments():
+            exp_id = item["id"]
+            item_labels = dict(item.get("labels") or {})
+            if has_filter:
+                explicit_id = exp_id in exp_set
+                item_case = item_labels.get("case_id", "")
+                case_conflict = bool(case_set and item_case and item_case not in case_set)
+                matched_label = (
+                    (bool(case_set) and item_case in case_set)
+                    or (bool(ticket_set) and item_labels.get("ticket", "") in ticket_set)
+                    or any(item_labels.get(k, "") in vals for k, vals in extra.items())
+                )
+                if not explicit_id and (case_conflict or not matched_label):
+                    continue
+            cand_count = item["candidate_count"]
+            run_count = item["run_count"]
+            passed_count = item.get("passed_run_count", 0)
+            failed_count = item.get("failed_run_count", 0)
+            active_count = item.get("active_run_count", 0)
+            if active_count > 0:
+                status = "running"
+            elif run_count == 0:
+                status = "idle"
+            elif failed_count > 0:
+                status = "warn" if passed_count > 0 else "failed"
+            else:
+                status = "ok"
+            updated_at = item.get("updated_at") or item["created_at"]
+            cards.append({
+                "id": exp_id,
+                "tool": "ablation",
+                "module_id": "ablation",
+                "kind": "ablation",
+                "title": item["title"],
+                "status": status,
+                "summary_md": f"{cand_count} candidates · {run_count} runs ({passed_count} passed)",
+                "metrics": {
+                    "candidates": cand_count,
+                    "runs": run_count,
+                    "passed_runs": passed_count,
+                },
+                "labels": item_labels,
+                "deep_link": f"/_m/ablation/ablation/?experiment={exp_id}",
+                "updated_at": updated_at,
+                "sort_ts": updated_at,
+            })
+        return sorted(cards, key=lambda card: card["updated_at"], reverse=True)
 
     def get(self, experiment_id: str) -> dict:
         return self._recover_interrupted_runs(self._load(experiment_id))
@@ -227,15 +320,23 @@ class Workbench:
         data = self.store.load(experiment_id)
         if data.get("id") != experiment_id or digest(data["baseline"]["request"]) != data["baseline"]["hash"]:
             raise ValueError("Experiment baseline integrity check failed")
+        data.setdefault("labels", {})
         return data
 
-    def import_source(self, source: dict, *, title: str = "") -> dict:
+    def import_source(self, source: dict, *, title: str = "", labels: dict[str, str] | None = None) -> dict:
         writable_intent()
         config = self.store.config()
+        secrets = configured_secrets(config)
+        merged_labels = validate_labels(labels)
+        env_case_id = os.environ.get("CASE_ID", "").strip()
+        if env_case_id and "case_id" not in merged_labels:
+            merged_labels["case_id"] = env_case_id
+        merged_labels = validate_labels(redact(merged_labels, secrets))
         provenance, request, response, kind = normalize_source(source, config)
         now = timestamp()
         experiment = {
-            "schema_version": SCHEMA_VERSION, "id": new_id("exp"), "title": redact(title, configured_secrets(config)) or f"{provenance['kind']} · {request['model']}", "created_at": now, "revision": 1,
+            "schema_version": SCHEMA_VERSION, "id": new_id("exp"), "title": redact(title, secrets) or f"{provenance['kind']} · {request['model']}", "created_at": now, "revision": 1,
+            "labels": merged_labels,
             "source": provenance,
             "baseline": {"request": request, "response": response, "hash": digest(request), "api_kind": kind},
             "candidates": [{"id": "baseline", "label": "Baseline", "parent": None, "patch": [], "rationale": "Fixed request captured at import.", "created_at": now}],
@@ -245,6 +346,21 @@ class Workbench:
         with self.store.lock(experiment["id"]):
             self.store.save(experiment, bump=False)
         return experiment
+
+    def set_labels(self, experiment_id: str, labels: dict[str, str]) -> dict:
+        writable_intent()
+        validated = validate_labels(labels)
+        if not validated:
+            raise ValueError("At least one label is required")
+        with self.store.lock(experiment_id):
+            experiment = self._load(experiment_id)
+            secrets = configured_secrets(self.store.config())
+            merged = dict(experiment.get("labels") or {})
+            merged.update(validate_labels(redact(validated, secrets)))
+            experiment["labels"] = merged
+            experiment["updated_at"] = timestamp()
+            self.store.save(experiment)
+        return self.get(experiment_id)
 
     def add_candidate(self, experiment_id: str, *, label: str, patch: list, rationale: str, parent: str = "baseline", prompt_files: list | None = None) -> dict:
         writable_intent()
@@ -668,6 +784,12 @@ class Workbench:
         integer(experiment.get("revision"), "revision", 1)
         text(experiment.get("title"), "title")
         text(experiment.get("created_at"), "created_at", empty=False)
+        if "updated_at" in experiment:
+            text(experiment.get("updated_at"), "updated_at", empty=False)
+        labels = experiment.get("labels", {})
+        require(isinstance(labels, dict), "labels must be an object")
+        validate_labels(labels)
+        experiment["labels"] = dict(labels)
         baseline = experiment.get("baseline")
         require(isinstance(baseline, dict), "baseline must be an object")
         validate_request(baseline.get("request"))

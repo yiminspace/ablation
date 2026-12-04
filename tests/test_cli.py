@@ -129,5 +129,46 @@ class CLITests(unittest.TestCase):
             with patch.object(Path, "expanduser", return_value=path):
                 self.assertEqual(read_json("~/input.json"), {"input": "fixture"})
 
+    def test_labels_on_import_auto_case_id_update_and_list_filter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "request.json"
+            request.write_text(json.dumps({"model": "fixture", "instructions": "Base", "input": "Task"}))
+            with patch.dict("os.environ", {"CASE_ID": "case_from_env"}, clear=False):
+                status, output, error = self.invoke(directory, ["import", str(request), "--label", "ticket=NA-101"])
+                self.assertEqual(status, 0, error)
+                exp1 = json.loads(output)
+                self.assertEqual(exp1["labels"], {"case_id": "case_from_env", "ticket": "NA-101"})
+
+                status, output, error = self.invoke(
+                    directory,
+                    ["import", str(request), "--label", "case_id=case_explicit", "--label", "ticket=NA-101"],
+                )
+                self.assertEqual(status, 0, error)
+                exp2 = json.loads(output)
+                self.assertEqual(exp2["labels"], {"case_id": "case_explicit", "ticket": "NA-101"})
+
+            status, output, error = self.invoke(directory, ["label", exp1["id"], "env=dev", "pr=42"])
+            self.assertEqual(status, 0, error)
+            updated = json.loads(output)
+            self.assertEqual(updated["labels"], {"case_id": "case_from_env", "ticket": "NA-101", "env": "dev", "pr": "42"})
+
+            status, output, error = self.invoke(directory, ["list", "--label", "ticket=NA-101"])
+            self.assertEqual(status, 0, error)
+            self.assertEqual({item["id"] for item in json.loads(output)}, {exp1["id"], exp2["id"]})
+            summary_cache = json.loads((Path(directory) / "experiments" / exp1["id"] / ".summary.json").read_text())
+            self.assertEqual(summary_cache["summary"]["labels"], updated["labels"])
+
+            status, output, error = self.invoke(
+                directory,
+                ["list", "--label", "ticket=NA-101", "--label", "env=dev"],
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual([item["id"] for item in json.loads(output)], [exp1["id"]])
+
+            status, _, _ = self.invoke(directory, ["import", str(request), "--label", "missing_equals"])
+            self.assertEqual(status, 2)
+            status, _, _ = self.invoke(directory, ["label", exp1["id"]])
+            self.assertEqual(status, 2)
+
 
 if __name__ == "__main__": unittest.main()
