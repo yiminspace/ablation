@@ -113,6 +113,9 @@ class Store:
             if (cached["version"] == version and cached["summary"]["id"] == path.parent.name
                     and isinstance(cached["summary"]["revision"], int)
                     and isinstance(cached["summary"]["created_at"], str)
+                    and isinstance(cached["summary"].get("labels"), dict)
+                    and isinstance(cached["summary"].get("passed_run_count"), int)
+                    and isinstance(cached["summary"].get("updated_at"), str)
                     and isinstance(cached["running_owners"], list)
                     and all(isinstance(pid, int) for pid in cached["running_owners"])):
                 return cached

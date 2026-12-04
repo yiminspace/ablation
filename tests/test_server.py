@@ -295,5 +295,79 @@ class ServerTests(unittest.TestCase):
         with installation_upgrade():
             pass
 
+    def test_contract_health_gateway_mount_host_csp_and_summary(self):
+        expected_health = {
+            "status": "ok",
+            "tool": "ablation",
+            "version": __version__,
+            "base_path": "/_m/ablation/ablation/",
+            "capabilities": ["web", "summary", "labels", "deep_link"],
+        }
+        for route in ("/health", "/ablation/health", "/_m/ablation/health", "/_m/ablation/ablation/health"):
+            self.assertEqual(self.request(route), (200, expected_health))
+
+        # Loopback Host/Origin on arbitrary port (e.g. Docket gateway :17850) allowed; CSP allows loopback frame-ancestors
+        for host_hdr in ("127.0.0.1:17850", "localhost:17850"):
+            status, payload = self.request(
+                "/_m/ablation/api/version",
+                headers={"Host": host_hdr, "Origin": f"http://{host_hdr}"},
+            )
+            self.assertEqual((status, payload), (200, {"version": __version__}))
+
+        for entry in ("/_m/ablation", "/_m/ablation/", "/_m/ablation/ablation", "/_m/ablation/ablation/"):
+            with urlopen(self.url + entry + "?experiment=saved&run=run_1") as response:
+                self.assertEqual(response.url, self.url + "/_m/ablation/ablation/?experiment=saved&run=run_1")
+                self.assertIn(
+                    "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+                    response.headers["Content-Security-Policy"],
+                )
+                html = response.read().decode()
+                self.assertIn('src="/_m/ablation/ablation/app.js"', html)
+                self.assertIn('href="/_m/ablation/ablation/"', html)
+
+        with urlopen(self.url + "/_m/ablation/ablation/app.js") as response:
+            js = response.read().decode()
+            self.assertIn("params.get('run')", js)
+
+        exp1 = self.workbench.import_source(
+            {"kind": "request", "data": {"model": "fixture", "input": "One"}},
+            title="Case A experiment",
+            labels={"case_id": "case_a", "ticket": "NA-10"},
+        )
+        with self.workbench.store.lock(exp1["id"]):
+            loaded = self.workbench.store.load(exp1["id"])
+            loaded["runs"].append({"id": "run_ok", "status": "completed", "passed": True, "created_at": loaded["created_at"]})
+            loaded["runs"].append({"id": "run_fail", "status": "completed", "passed": False, "created_at": loaded["created_at"]})
+            self.workbench.store.save(loaded)
+        exp2 = self.workbench.import_source(
+            {"kind": "request", "data": {"model": "fixture", "input": "Two"}},
+            title="Case B experiment",
+            labels={"case_id": "case_b", "ticket": "NA-20"},
+        )
+
+        for summary_route in ("/api/summary", "/ablation/api/summary", "/_m/ablation/api/summary"):
+            status, body = self.request(summary_route + "?case_id=case_a&ticket=&experiment=")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(body["summaries"]), 1)
+            card = body["summaries"][0]
+            self.assertEqual(card["id"], exp1["id"])
+            self.assertEqual(card["tool"], "ablation")
+            self.assertEqual(card["kind"], "ablation")
+            self.assertEqual(card["title"], "Case A experiment")
+            self.assertEqual(card["status"], "warn")
+            self.assertEqual(card["metrics"], {"candidates": 1, "runs": 2, "passed_runs": 1})
+            self.assertEqual(card["labels"], {"case_id": "case_a", "ticket": "NA-10"})
+            self.assertEqual(card["deep_link"], f"/_m/ablation/ablation/?experiment={exp1['id']}")
+            self.assertTrue(card["updated_at"])
+
+        status, by_ticket = self.request("/api/summary?ticket=NA-20")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in by_ticket["summaries"]], [exp2["id"]])
+        self.assertEqual(by_ticket["summaries"][0]["status"], "idle")
+
+        status, by_exp = self.request(f"/api/summary?experiment={exp1['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in by_exp["summaries"]], [exp1["id"]])
+
 
 if __name__ == "__main__": unittest.main()

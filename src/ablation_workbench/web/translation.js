@@ -40,13 +40,14 @@
   }
   window.AblationInlineChanges = inlineChanges;
   async function readTranslationStream(path, body, onEvent) {
-    const response = await fetch('/ablation' + path, {
+    const basePrefix = globalThis.location?.pathname?.startsWith('/_m/ablation') ? '/_m/ablation' : '';
+    const response = await fetch(basePrefix + '/ablation' + path, {
       method:'POST', headers:{Accept:'text/event-stream','Content-Type':'application/json','X-Ablation-Client':'local'}, body:JSON.stringify(body),
     });
     if (!response.ok) {
       const value = await response.json();
       if (response.status === 404 && value.error?.code === 'not_found' && value.error?.message === 'Unknown experiment route' && path.endsWith('/stream')) {
-        const legacy = await fetch('/ablation' + path.slice(0,-7), {
+        const legacy = await fetch(basePrefix + '/ablation' + path.slice(0,-7), {
           method:'POST', headers:{Accept:'application/json','Content-Type':'application/json','X-Ablation-Client':'local'}, body:JSON.stringify(body),
         });
         const session = await legacy.json();

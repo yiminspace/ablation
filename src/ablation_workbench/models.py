@@ -141,3 +141,32 @@ def validate_checks(checks: list | None) -> list:
             raise ValueError(f"Unknown check kind: {kind}")
     canonical(checks)
     return checks
+
+
+def validate_labels(labels: dict[str, str] | None) -> dict[str, str]:
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict) or len(labels) > 64:
+        raise ValueError("Labels must be an object with at most 64 entries")
+    normalized: dict[str, str] = {}
+    for key, value in labels.items():
+        if not isinstance(key, str) or not key.strip() or len(key.strip()) > 128:
+            raise ValueError("Label keys must be non-empty strings")
+        if not isinstance(value, str) or len(value) > 1024:
+            raise ValueError("Label values must be strings")
+        normalized[key.strip()] = value
+    canonical(normalized)
+    return normalized
+
+
+def parse_label_pairs(items: list[str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items or []:
+        if not isinstance(item, str) or "=" not in item:
+            raise ValueError(f"Invalid label {item!r}; expected KEY=VALUE")
+        key, _, value = item.partition("=")
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid label {item!r}; key must be non-empty")
+        result[key] = value
+    return validate_labels(result)

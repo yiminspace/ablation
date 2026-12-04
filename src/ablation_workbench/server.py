@@ -27,9 +27,21 @@ ACTIVE = {"queued", "running", "cancelling"}
 WEB = Path(__file__).parent / "web"
 DEFAULT_PORT = 8766
 BASE_PATH = "/ablation"
+MOUNT_PREFIX = "/_m/ablation"
+CSP_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*"
+
+
+def split_mount(path, headers=None):
+    if path == MOUNT_PREFIX or path.startswith(MOUNT_PREFIX + "/"):
+        return MOUNT_PREFIX, (path[len(MOUNT_PREFIX):] or "/")
+    if headers and headers.get("X-Forwarded-Prefix", "").rstrip("/") == MOUNT_PREFIX:
+        return MOUNT_PREFIX, path
+    return "", path
 
 
 def route_path(path):
+    if path == MOUNT_PREFIX or path.startswith(MOUNT_PREFIX + "/"):
+        path = path[len(MOUNT_PREFIX):] or "/"
     if path == BASE_PATH or path.startswith(BASE_PATH + "/"):
         return path[len(BASE_PATH):] or "/"
     return path
@@ -178,15 +190,36 @@ def make_server(workbench, port=0):
 
         def valid_local(self, mutation=False):
             host = self.headers.get("Host", "")
+            if not host:
+                return False
             parsed = urlsplit("//" + host)
             try:
-                if parsed.hostname not in ("localhost", "127.0.0.1", "::1") or parsed.port != self.server.server_port:
-                    return False
-            except ValueError: return False
+                port = parsed.port
+            except ValueError:
+                return False
+            if (
+                parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path != ""
+                or (port is not None and not (1 <= port <= 65535))
+            ):
+                return False
             origin = self.headers.get("Origin")
             if origin:
                 url = urlsplit(origin)
-                if url.scheme != "http" or url.netloc != host or url.path not in ("", "/"):
+                try:
+                    origin_port = url.port
+                except ValueError:
+                    return False
+                if (
+                    url.scheme != "http"
+                    or url.hostname not in ("localhost", "127.0.0.1", "::1")
+                    or url.username is not None
+                    or url.password is not None
+                    or (origin_port is not None and not (1 <= origin_port <= 65535))
+                    or url.path not in ("", "/")
+                ):
                     return False
             return not mutation or self.headers.get("X-Ablation-Client") == "local"
 
@@ -196,7 +229,7 @@ def make_server(workbench, port=0):
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", CSP_POLICY)
             for key, value in (extra or {}).items(): self.send_header(key, value)
             self.end_headers()
             self.wfile.write(content)
@@ -256,20 +289,48 @@ def make_server(workbench, port=0):
             try:
                 if not self.valid_local(): self.error(ValueError("Local origin required"), 403); return
                 parsed = urlsplit(self.path)
-                if parsed.path in ("/", "/index.html", BASE_PATH):
-                    target = BASE_PATH + "/" + ("?" + parsed.query if parsed.query else "")
+                mount, inner_path = split_mount(parsed.path, self.headers)
+                path = route_path(inner_path)
+                if path == "/health":
+                    self.send_json({
+                        "status": "ok",
+                        "tool": "ablation",
+                        "version": __version__,
+                        "base_path": "/_m/ablation/ablation/",
+                        "capabilities": ["web", "summary", "labels", "deep_link"],
+                    })
+                    return
+                if inner_path in ("/", "/index.html", BASE_PATH):
+                    target = mount + BASE_PATH + "/" + ("?" + parsed.query if parsed.query else "")
                     self.send_bytes(b"", 302, extra={"Location": target})
                     return
-                path = route_path(parsed.path)
                 if path == "/api/events":
                     self.send_events()
                     return
                 if path in assets:
                     content, content_type = assets[path]
+                    if mount and path == "/":
+                        content = content.replace(b'"/ablation/', (f'"{mount}{BASE_PATH}/').encode())
                     self.send_bytes(content, content_type=content_type)
                     return
-                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-                if path == "/api/experiments": result = {"experiments": workbench.list_experiments()}
+                raw_qs = parse_qs(parsed.query)
+                query = {k: v[0] for k, v in raw_qs.items()}
+                if path == "/api/summary":
+                    def _qs_vals(key: str) -> list[str]:
+                        out = []
+                        for raw in raw_qs.get(key, []):
+                            out.extend(part.strip() for part in raw.split(",") if part.strip())
+                        return out
+                    extra_keys = {k: raw_qs[k] for k in ("worktree", "thread_id", "session_id", "branch", "pr") if k in raw_qs}
+                    result = {
+                        "summaries": workbench.summaries(
+                            case_ids=_qs_vals("case_id"),
+                            tickets=_qs_vals("ticket"),
+                            experiments=_qs_vals("experiment"),
+                            extra_labels=extra_keys,
+                        )
+                    }
+                elif path == "/api/experiments": result = {"experiments": workbench.list_experiments()}
                 elif path == "/api/config": result = public_config(workbench.workspace)
                 elif path == "/api/jobs": result = {"jobs": jobs.list() + agent.list_jobs()}
                 elif path == "/api/version": result = {"version": __version__}
@@ -309,13 +370,14 @@ def make_server(workbench, port=0):
         def do_POST(self):
             try:
                 if not self.valid_local(mutation=True): self.error(ValueError("Local origin and client header required"), 403); return
-                path = route_path(urlsplit(self.path).path)
+                _, inner_path = split_mount(urlsplit(self.path).path, self.headers)
+                path = route_path(inner_path)
                 body = self.read_body()
                 if path == "/api/import":
                     source = body.get("source", {})
                     if not isinstance(source, dict) or set(source) - {"kind", "data", "url", "ref", "profile", "response"}:
                         raise ValueError("GUI imports accept JSON content or source URL; local paths are CLI-only")
-                    result = workbench.import_source(source, title=body.get("title", ""))
+                    result = workbench.import_source(source, title=body.get("title", ""), labels=body.get("labels"))
                 elif path == "/api/import-bundle":
                     with tempfile.TemporaryDirectory() as directory:
                         target = Path(directory) / "bundle.json"; target.write_text(json.dumps(body))
@@ -329,6 +391,7 @@ def make_server(workbench, port=0):
                 elif match := re.fullmatch(r"/api/experiments/([A-Za-z0-9_-]+)/(.*)", path):
                     eid, action = match.groups()
                     if action == "candidates": result = workbench.add_candidate(eid, **body)
+                    elif action == "labels": result = workbench.set_labels(eid, body.get("labels", body))
                     elif action == "change-groups": result = workbench.set_change_groups(eid, **body)
                     elif action == "scenarios": result = workbench.add_scenario(eid, **body)
                     elif action == "reviews": result = workbench.submit_review(eid, body)

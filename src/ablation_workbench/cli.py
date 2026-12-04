@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .engine import Workbench
+from .models import parse_label_pairs
 
 
 def default_workspace():
@@ -103,7 +104,13 @@ def parser():
     imp.add_argument("--profile", default="")
     imp.add_argument("--title", default="")
     imp.add_argument("--response", help="Optional original response JSON")
-    sub.add_parser("list")
+    imp.add_argument("--label", action="append", dest="labels", default=[], metavar="KEY=VALUE", help="Context label KEY=VALUE (repeatable)")
+    lst = sub.add_parser("list")
+    lst.add_argument("--label", action="append", dest="labels", default=[], metavar="KEY=VALUE", help="Filter experiments matching all KEY=VALUE labels")
+    lbl = sub.add_parser("label", help="Set or update KEY=VALUE labels on an experiment")
+    lbl.add_argument("experiment")
+    lbl.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="KEY=VALUE labels")
+    lbl.add_argument("--label", action="append", dest="flag_pairs", default=[], metavar="KEY=VALUE", help="KEY=VALUE label")
     show = sub.add_parser("show"); show.add_argument("experiment")
     demo = sub.add_parser("demo", help="Create a synthetic walkthrough, with no model requests")
     demo.add_argument("--open", action="store_true")
@@ -212,8 +219,14 @@ def main(argv=None):
                 source["ref"] = args.source
             if args.response:
                 source["response"] = read_json(args.response)
-            result = workbench.import_source(source, title=args.title)
-        elif cmd == "list": result = workbench.list_experiments()
+            result = workbench.import_source(source, title=args.title, labels=parse_label_pairs(args.labels))
+        elif cmd == "list":
+            result = workbench.list_experiments(labels=parse_label_pairs(args.labels) if args.labels else None)
+        elif cmd == "label":
+            combined = [*(args.flag_pairs or []), *(args.pairs or [])]
+            if not combined:
+                raise ValueError("Provide at least one KEY=VALUE label")
+            result = workbench.set_labels(args.experiment, parse_label_pairs(combined))
         elif cmd == "show": result = workbench.get(args.experiment)
         elif cmd in ("demo", "gui"):
             from .server import serve
