@@ -313,8 +313,164 @@ class Workbench:
             })
         return sorted(cards, key=lambda card: card["updated_at"], reverse=True)
 
+    @staticmethod
+    def _extract_run_tool_calls(run: dict) -> list[dict]:
+        response = run.get("response")
+        if not isinstance(response, dict):
+            return []
+        output = response.get("output")
+        if isinstance(output, list):
+            return [
+                {"id": item.get("call_id"), "name": item.get("name")}
+                for item in output
+                if isinstance(item, dict) and item.get("type") == "function_call"
+            ]
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                return [
+                    {"id": tc.get("id"), "name": (tc.get("function") or {}).get("name")}
+                    for tc in msg["tool_calls"]
+                    if isinstance(tc, dict)
+                ]
+        return []
+
+    @classmethod
+    def _slim_run(cls, run: dict) -> dict:
+        keep_keys = (
+            "id", "batch_id", "candidate", "scenario", "repeat", "status", "passed",
+            "checks", "check_definitions", "error", "created_at", "completed_at",
+            "elapsed_ms", "profile", "target", "parent_run_id", "root_run_id",
+            "continuation", "external_evidence", "observers", "tracking",
+            "request_hash", "software_version", "recorded_revision",
+        )
+        slim = {k: run[k] for k in keep_keys if k in run}
+        slim["slim"] = True
+        response = run.get("response") if isinstance(run.get("response"), dict) else {}
+        request = run.get("request") if isinstance(run.get("request"), dict) else {}
+        model = response.get("model") or (request.get("model") if "$blob" not in request else None)
+        if isinstance(model, str) and model:
+            slim["model"] = model
+        usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        total_tokens = usage.get("total_tokens")
+        if isinstance(total_tokens, int):
+            slim["tokens"] = total_tokens
+        slim["tool_calls"] = cls._extract_run_tool_calls(run)
+        return slim
+
     def get(self, experiment_id: str) -> dict:
         return self._recover_interrupted_runs(self._load(experiment_id))
+
+    def get_slim(self, experiment_id: str) -> dict:
+        raw = self.store.load_raw(experiment_id)
+        if raw.get("id") != experiment_id or digest(raw["baseline"]["request"]) != raw["baseline"]["hash"]:
+            raise ValueError("Experiment baseline integrity check failed")
+        raw.setdefault("labels", {})
+        if self._running_owners(raw):
+            raw = self._recover_interrupted_runs(self._load(experiment_id))
+        result = {
+            key: raw[key]
+            for key in ("schema_version", "id", "title", "created_at", "revision", "labels", "candidates", "scenarios", "reviews")
+            if key in raw
+        }
+        if "synthetic" in raw:
+            result["synthetic"] = raw["synthetic"]
+        result["updated_at"] = self._experiment_updated_at(raw)
+        result["source"] = {k: v for k, v in (raw.get("source") or {}).items() if k != "evidence"}
+        baseline_slim: dict[str, Any] = {"hash": raw["baseline"]["hash"]}
+        if "response" in raw["baseline"]:
+            baseline_slim["response"] = raw["baseline"]["response"]
+        result["baseline"] = baseline_slim
+        result["runs"] = [self._slim_run(run) for run in raw.get("runs", [])]
+        result["slim"] = True
+        return result
+
+    def get_run(self, experiment_id: str, run_id: str) -> dict:
+        raw = self.store.load_raw(experiment_id)
+        if raw.get("id") != experiment_id:
+            raise ValueError("Experiment baseline integrity check failed")
+        for run in raw.get("runs", []):
+            if run.get("id") == run_id:
+                return self.store.hydrate_run(experiment_id, run)
+        raise FileNotFoundError(f"Unknown run: {run_id}")
+
+    def show_view(self, experiment_id: str, *, view: str = "full") -> dict:
+        if view == "full":
+            return self.get(experiment_id)
+        slim = self.get_slim(experiment_id)
+        if view == "compact":
+            return slim
+        if view == "candidates":
+            return {
+                "id": slim["id"],
+                "title": slim["title"],
+                "revision": slim["revision"],
+                "labels": slim.get("labels", {}),
+                "candidates": [
+                    {
+                        "id": c["id"],
+                        "label": c.get("label", ""),
+                        "parent": c.get("parent"),
+                        "rationale": c.get("rationale", ""),
+                        "created_at": c.get("created_at"),
+                        "prompt_files": [pf.get("path") for pf in (c.get("prompt_files") or []) if isinstance(pf, dict)],
+                    }
+                    for c in slim.get("candidates", [])
+                ],
+            }
+        if view == "runs":
+            return {
+                "id": slim["id"],
+                "title": slim["title"],
+                "revision": slim["revision"],
+                "runs": slim.get("runs", []),
+            }
+        if view == "summary":
+            runs = slim.get("runs", [])
+            matrix: dict[str, dict[str, dict]] = {}
+            for run in runs:
+                cid = run.get("candidate", "baseline")
+                sid = run.get("scenario", "original")
+                cell = matrix.setdefault(cid, {}).setdefault(sid, {"total": 0, "passed": 0, "failed": 0, "error": 0, "unscored": 0})
+                cell["total"] += 1
+                if run.get("status") in {"error", "failed", "interrupted"} or run.get("error"):
+                    cell["error"] += 1
+                elif run.get("passed") is True:
+                    cell["passed"] += 1
+                elif run.get("passed") is False:
+                    cell["failed"] += 1
+                else:
+                    cell["unscored"] += 1
+            return {
+                "id": slim["id"],
+                "title": slim["title"],
+                "revision": slim["revision"],
+                "created_at": slim["created_at"],
+                "updated_at": slim["updated_at"],
+                "labels": slim.get("labels", {}),
+                "candidates": [{"id": c["id"], "label": c.get("label", "")} for c in slim.get("candidates", [])],
+                "scenarios": [{"id": s["id"], "label": s.get("label", ""), "origin": s.get("origin")} for s in slim.get("scenarios", [])],
+                "run_count": len(runs),
+                "review_count": len(slim.get("reviews", [])),
+                "matrix": matrix,
+                "runs": [
+                    {
+                        "id": r["id"],
+                        "candidate": r.get("candidate"),
+                        "scenario": r.get("scenario"),
+                        "status": r.get("status"),
+                        "passed": r.get("passed"),
+                        "model": r.get("model"),
+                        "elapsed_ms": r.get("elapsed_ms"),
+                        "tool_calls": [tc.get("name") for tc in (r.get("tool_calls") or []) if tc.get("name")],
+                        "evidence_urls": [e.get("url") for e in (r.get("external_evidence") or []) if isinstance(e, dict) and e.get("url")],
+                        "parent_run_id": r.get("parent_run_id"),
+                    }
+                    for r in runs
+                ],
+            }
+        raise ValueError(f"Unsupported show view: {view}")
 
     def _load(self, experiment_id: str) -> dict:
         data = self.store.load(experiment_id)

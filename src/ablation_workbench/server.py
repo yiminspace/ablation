@@ -12,10 +12,11 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 import uuid
 import webbrowser
 
-from .cli import read_config
+from .cli import default_workspace, read_config, save_config
 from . import __version__
 from .demo import create_demo
 from .events import UpdateEvents
@@ -160,13 +161,37 @@ class ReplayJobs:
             return job
 
 
+def _default_llm_settings(workspace):
+    default_ws = default_workspace().expanduser().resolve()
+    current_ws = Path(workspace).expanduser().resolve()
+    if default_ws == current_ws:
+        return None
+    try:
+        cfg = read_config(default_ws)
+    except (OSError, ValueError):
+        return None
+    llm = cfg.get("llm")
+    return llm if isinstance(llm, dict) and llm.get("base_url") and llm.get("model") else None
+
+
 def public_config(workspace):
     config = read_config(workspace)
     profiles = {}
     for name, raw in config.get("profiles", {}).items():
         profiles[name] = {key: raw[key] for key in ("base_url", "source_base_url", "source_path", "source_request_pointer", "source_response_pointer", "source_fields", "api_key_env", "token_env", "source_user_env", "source_password_env") if key in raw}
     agent = config.get("agent", {})
-    return {"profiles": profiles, "agent": {"configured": bool(agent.get("backend")), "backend": agent.get("backend")}, "workspace": str(workspace)}
+    llm = config.get("llm") if isinstance(config.get("llm"), dict) else None
+    llm_configured = bool(llm and llm.get("base_url") and llm.get("model"))
+    return {
+        "profiles": profiles,
+        "agent": {"configured": bool(agent.get("backend")), "backend": agent.get("backend")},
+        "llm": {
+            "configured": llm_configured,
+            "model": llm.get("model") if llm_configured else None,
+            "default_available": (not llm_configured) and bool(_default_llm_settings(workspace)),
+        },
+        "workspace": str(workspace),
+    }
 
 
 def make_server(workbench, port=0):
@@ -349,7 +374,9 @@ def make_server(workbench, port=0):
                             if str(revision) == known_revision:
                                 self.send_json({"revision": revision})
                                 return
-                        result = workbench.get(eid)
+                        result = workbench.get_slim(eid) if query.get("slim") in ("1", "true") else workbench.get(eid)
+                    elif match := re.fullmatch(r"runs/([A-Za-z0-9_-]+)", action):
+                        result = workbench.get_run(eid, match[1])
                     elif action == "diff":
                         result = workbench.compare(eid, **{k: v for k, v in query.items() if k in ("base", "candidate", "scenario", "artifact", "format")})
                     elif action == "translation":
@@ -383,6 +410,14 @@ def make_server(workbench, port=0):
                         target = Path(directory) / "bundle.json"; target.write_text(json.dumps(body))
                         result = workbench.import_bundle(target)
                 elif path == "/api/demo": result = create_demo(workbench)
+                elif path == "/api/config/inherit-llm":
+                    inherited = _default_llm_settings(workbench.workspace)
+                    if not inherited:
+                        raise ValueError("默认公共工作区尚未配置翻译 LLM 源。")
+                    cfg = read_config(workbench.workspace)
+                    cfg["llm"] = dict(inherited)
+                    save_config(workbench.workspace, cfg)
+                    result = public_config(workbench.workspace)
                 elif path == "/api/upgrade":
                     from .updates import perform_upgrade
                     result = perform_upgrade(workbench.workspace)
@@ -449,9 +484,56 @@ def close_jobs(server):
         time.sleep(0.1)
 
 
-def serve(workbench, experiment_id=None, port=None, open_browser=True):
-    if experiment_id: workbench.get(experiment_id)
+def _server_state_path(workspace) -> Path:
+    return Path(workspace).expanduser().resolve() / ".server.json"
+
+
+def discover_running_server(workspace, *, requested_port=None):
+    state_path = _server_state_path(workspace)
+    if not state_path.exists() or state_path.is_symlink():
+        return None
+    try:
+        info = json.loads(state_path.read_text(encoding="utf-8"))
+        pid = info.get("pid")
+        running_port = info.get("port")
+        if not isinstance(pid, int) or not isinstance(running_port, int) or not ReplayJobs.alive(pid):
+            return None
+        if requested_port is not None and requested_port != 0 and requested_port != running_port:
+            return None
+        with urlopen(f"http://127.0.0.1:{running_port}{BASE_PATH}/health", timeout=0.6) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        if health.get("tool") != "ablation":
+            return None
+        with urlopen(f"http://127.0.0.1:{running_port}{BASE_PATH}/api/config", timeout=0.6) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+        if cfg.get("workspace") == str(Path(workspace).expanduser().resolve()):
+            return {"pid": pid, "port": running_port, "workspace": str(Path(workspace).expanduser().resolve())}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def serve(workbench, experiment_id=None, port=None, open_browser=True, reuse=True):
+    if experiment_id: workbench.get_slim(experiment_id)
+    if reuse and port != 0:
+        existing = discover_running_server(workbench.workspace, requested_port=port)
+        if existing:
+            url = f"http://127.0.0.1:{existing['port']}{BASE_PATH}/" + (f"?experiment={experiment_id}" if experiment_id else "")
+            print(json.dumps({"url": url, "workspace": str(workbench.workspace), "reused": True, "pid": existing["pid"]}), flush=True)
+            if open_browser: webbrowser.open(url)
+            return
     server = make_server(workbench, port)
+    state_path = _server_state_path(workbench.workspace)
+    try:
+        save_json(state_path, {
+            "pid": os.getpid(),
+            "port": server.server_port,
+            "workspace": str(workbench.workspace),
+            "version": __version__,
+            "started_at": now(),
+        })
+    except OSError:
+        pass
     url = f"http://127.0.0.1:{server.server_port}{BASE_PATH}/" + (f"?experiment={experiment_id}" if experiment_id else "")
     print(json.dumps({"url": url, "workspace": str(workbench.workspace)}), flush=True)
     if open_browser: webbrowser.open(url)
@@ -465,3 +547,8 @@ def serve(workbench, experiment_id=None, port=None, open_browser=True):
         update_thread.join(timeout=4)
         close_jobs(server)
         server.server_close()
+        try:
+            if state_path.exists() and json.loads(state_path.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                state_path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass

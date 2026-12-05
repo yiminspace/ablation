@@ -83,13 +83,14 @@
     }
   }
   window.readTranslationStream = readTranslationStream;
-  window.AblationTranslation = function ({api, onChange, stream = readTranslationStream, isActive = () => !document.hidden && document.hasFocus()}) {
+  window.AblationTranslation = function ({api, onChange, stream = readTranslationStream, isActive = () => !document.hidden && document.hasFocus(), llmConfigured = () => true, defaultLlmAvailable = () => false}) {
     let context = null, signature = '', session = null, visible = false, loading = false, pending = false, error = '', timer = null, operation = 0;
     let drafts = new Map();
     let autoAttempted = false;
     const busy = () => pending || Boolean(session?.busy);
     function activate() {
       if (!isActive() || !context || loading || busy() || autoAttempted || !session?.rows.length) return;
+      if (!llmConfigured() && !session.translations.length) return;
       autoAttempted = true;
       translate();
     }
@@ -185,7 +186,15 @@
         if (!context) return '';
         const tasks = session?.tasks || [], completed = tasks.filter(task => task.status === 'completed').length;
         const label = busy() ? tasks.length ? `翻译中 ${completed}/${tasks.length} 段` : '翻译中…' : '翻译';
-        return `<span class="translation-tools"><button class="text-btn" data-action="translate-diff" ${loading || busy() || session?.rows.length === 0 ? 'disabled' : ''}>${label}</button>${error ? `<span class="translation-error" role="alert">${esc(error)}</span>` : ''}</span>`;
+        const unconfigured = !llmConfigured() && !session?.translations?.length && !error;
+        const inheritBtn = unconfigured && defaultLlmAvailable() ? '<button class="text-btn" data-action="inherit-llm">复用公共工作区配置</button>' : '';
+        const unconfiguredNote = unconfigured ? `<span class="translation-unconfigured">未配置翻译模型${inheritBtn ? ' · ' : ''}</span>${inheritBtn}` : '';
+        return `<span class="translation-tools"><button class="text-btn" data-action="translate-diff" ${loading || busy() || session?.rows.length === 0 ? 'disabled' : ''}>${label}</button>${unconfiguredNote}${error ? `<span class="translation-error" role="alert">${esc(error)}</span>` : ''}</span>`;
+      },
+      retryAuto() {
+        autoAttempted = false;
+        error = '';
+        activate();
       },
       columnVisible() { return visible; },
       cellMarkup(index, same) {

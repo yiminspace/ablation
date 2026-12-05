@@ -47,6 +47,14 @@ def save_config(workspace, data):
 
 
 def configure_profile(args, workspace):
+    config = read_config(workspace)
+    profiles = config.setdefault("profiles", {})
+    if getattr(args, "delete", False):
+        if args.name not in profiles:
+            raise FileNotFoundError(f"Unknown profile: {args.name}")
+        del profiles[args.name]
+        save_config(workspace, config)
+        return {"deleted": args.name, "config": str(config_path(workspace)), "remaining": len(profiles)}
     profile = {}
     for key in ("base_url", "source_base_url", "source_path", "source_request_pointer", "source_response_pointer", "api_key_env", "token_env", "source_user_env", "source_password_env"):
         value = getattr(args, key, None)
@@ -63,19 +71,70 @@ def configure_profile(args, workspace):
         profile["source_fields"] = json.loads(args.source_fields_json)
     if args.observers_json is not None:
         profile["observers"] = read_json(args.observers_json)
+    if not profile:
+        if args.name == "list":
+            return {"profiles": sorted(profiles.keys()), "count": len(profiles), "config": str(config_path(workspace))}
+        if args.name in profiles:
+            return {"profile": args.name, "config": str(config_path(workspace)), "settings": profiles[args.name]}
+        raise ValueError("Provide at least one setting to create a profile, or use 'ablation config profiles' to list profiles")
     from .observation import validate_observers
     validate_observers(profile.get("observers", []))
-    config = read_config(workspace)
-    config.setdefault("profiles", {}).setdefault(args.name, {}).update(profile)
+    profiles.setdefault(args.name, {}).update(profile)
     from .sources import validate_source_profile
-    validate_source_profile(config["profiles"][args.name])
-    validate_observers(config["profiles"][args.name].get("observers", []))
+    validate_source_profile(profiles[args.name])
+    validate_observers(profiles[args.name].get("observers", []))
     save_config(workspace, config)
-    return {"profile": args.name, "config": str(config_path(workspace)), "settings": config["profiles"][args.name]}
+    return {"profile": args.name, "config": str(config_path(workspace)), "settings": profiles[args.name]}
+
+
+def manage_profiles(args, workspace):
+    config = read_config(workspace)
+    profiles = config.setdefault("profiles", {})
+    if getattr(args, "prune_empty", False):
+        removed = [name for name, value in list(profiles.items()) if not isinstance(value, dict) or not value]
+        for name in removed:
+            del profiles[name]
+        if removed:
+            save_config(workspace, config)
+        return {"pruned": sorted(removed), "remaining": len(profiles), "config": str(config_path(workspace))}
+    if getattr(args, "delete", None):
+        removed = []
+        for name in args.delete:
+            if name not in profiles:
+                raise FileNotFoundError(f"Unknown profile: {name}")
+            del profiles[name]
+            removed.append(name)
+        save_config(workspace, config)
+        return {"deleted": removed, "remaining": len(profiles), "config": str(config_path(workspace))}
+    return {
+        "count": len(profiles),
+        "config": str(config_path(workspace)),
+        "profiles": {
+            name: {k: v for k, v in value.items() if k in ("base_url", "source_base_url", "api_key_env", "token_env")}
+            for name, value in sorted(profiles.items())
+            if isinstance(value, dict)
+        },
+    }
 
 
 def configure_llm(args, workspace):
     from .translation import llm_config
+    if getattr(args, "inherit_default", False):
+        default_ws = default_workspace().expanduser().resolve()
+        current_ws = Path(workspace).expanduser().resolve()
+        if default_ws == current_ws:
+            raise ValueError("Current workspace is already the default workspace")
+        default_cfg = read_config(default_ws)
+        raw = default_cfg.get("llm")
+        if not isinstance(raw, dict):
+            raise ValueError(f"No LLM config found in default workspace: {default_ws}")
+        settings = llm_config({"llm": raw})
+        config = read_config(workspace)
+        config["llm"] = settings
+        save_config(workspace, config)
+        return {"config": str(config_path(workspace)), "inherited_from": str(default_ws), "llm": settings}
+    if not args.base_url or not args.model:
+        raise ValueError("--base-url and --model are required unless --inherit-default is set")
     settings = {"base_url": args.base_url, "model": args.model, "api": args.api,
                 "timeout_seconds": args.timeout, "thinking": args.thinking, "bifrost": args.bifrost}
     if args.credential_command_json:
@@ -111,13 +170,20 @@ def parser():
     lbl.add_argument("experiment")
     lbl.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="KEY=VALUE labels")
     lbl.add_argument("--label", action="append", dest="flag_pairs", default=[], metavar="KEY=VALUE", help="KEY=VALUE label")
-    show = sub.add_parser("show"); show.add_argument("experiment")
+    show = sub.add_parser("show", help="Show an experiment (full JSON by default, or a lightweight view)")
+    show.add_argument("experiment")
+    show_view = show.add_mutually_exclusive_group()
+    show_view.add_argument("--summary", action="store_true", help="Compact summary with candidate/scenario matrix, pass rates, tool calls, and evidence URLs")
+    show_view.add_argument("--runs", action="store_true", help="Lightweight run records without heavy request/response payloads")
+    show_view.add_argument("--candidates", action="store_true", help="Candidate IDs, labels, rationale, and prompt files")
+    show_view.add_argument("--compact", action="store_true", help="Full metadata with slim runs (omits large request/response bodies)")
     demo = sub.add_parser("demo", help="Create a synthetic walkthrough, with no model requests")
     demo.add_argument("--open", action="store_true")
-    gui = sub.add_parser("gui", help="Serve the local review workspace")
+    gui = sub.add_parser("gui", help="Serve the local review workspace (reuses an already running server for the same workspace)")
     gui.add_argument("experiment", nargs="?")
     gui.add_argument("--port", type=int, help="Bind this port (default: 8766, then the next free port; 0: random)")
     gui.add_argument("--no-open", action="store_true")
+    gui.add_argument("--no-reuse", action="store_true", help="Start a new GUI server instead of reusing an active one for this workspace")
     candidate = sub.add_parser("candidate", help="Create an immutable candidate")
     candidate.add_argument("experiment"); candidate.add_argument("--label", required=True)
     candidate.add_argument("--patch", required=True, help="JSON Patch file or '-' for stdin")
@@ -162,8 +228,9 @@ def parser():
     config = sub.add_parser("config"); cs = config.add_subparsers(dest="config_action", required=True)
     cs.add_parser("show")
     llm = cs.add_parser("llm", help="Configure the translation LLM source independently of replay")
-    llm.add_argument("--base-url", required=True, help="OpenAI-compatible API base, including its version path")
-    llm.add_argument("--model", required=True)
+    llm.add_argument("--base-url", help="OpenAI-compatible API base, including its version path")
+    llm.add_argument("--model")
+    llm.add_argument("--inherit-default", action="store_true", help="Copy translation LLM config from the default public workspace")
     llm.add_argument("--api", choices=["chat", "responses"], default="chat")
     credentials = llm.add_mutually_exclusive_group()
     credentials.add_argument("--api-key-env", help="Credential environment variable (default: ABLATION_LLM_API_KEY)")
@@ -172,11 +239,16 @@ def parser():
     llm.add_argument("--timeout", type=int, default=120)
     llm.add_argument("--thinking", choices=["default", "disabled"], default="default")
     llm.add_argument("--bifrost", action="store_true")
-    profile = cs.add_parser("profile"); profile.add_argument("name")
+    profile = cs.add_parser("profile", help="Create, update, inspect, or delete a named profile")
+    profile.add_argument("name")
+    profile.add_argument("--delete", action="store_true", help="Delete this profile")
     for flag in ("base-url", "source-base-url", "source-path", "source-request-pointer", "source-response-pointer", "api-key-env", "token-env", "source-user-env", "source-password-env"):
         profile.add_argument("--" + flag)
     profile.add_argument("--observers-json", help="JSON file containing optional tracking headers and external evidence observers")
     profile.add_argument("--source-fields-json", help="JSON object mapping top-level request field names to source JSON Pointers")
+    profiles_cmd = cs.add_parser("profiles", help="List, delete, or prune configured profiles")
+    profiles_cmd.add_argument("--delete", action="append", metavar="NAME", help="Delete one or more profiles by name")
+    profiles_cmd.add_argument("--prune-empty", action="store_true", help="Remove empty/invalid profiles")
     agent = sub.add_parser("agent"); ats = agent.add_subparsers(dest="agent_action", required=True)
     ac = ats.add_parser("configure"); ac.add_argument("--backend", choices=["codex", "command"], default="codex")
     ac.add_argument("--cwd", type=Path); ac.add_argument("--command-json", help="JSON argv array for custom command; reads task from stdin")
@@ -227,7 +299,9 @@ def main(argv=None):
             if not combined:
                 raise ValueError("Provide at least one KEY=VALUE label")
             result = workbench.set_labels(args.experiment, parse_label_pairs(combined))
-        elif cmd == "show": result = workbench.get(args.experiment)
+        elif cmd == "show":
+            view = "summary" if args.summary else "runs" if args.runs else "candidates" if args.candidates else "compact" if args.compact else "full"
+            result = workbench.show_view(args.experiment, view=view)
         elif cmd in ("demo", "gui"):
             from .server import serve
             if cmd == "demo":
@@ -237,7 +311,7 @@ def main(argv=None):
                     serve(workbench, experiment_id=result["id"])
                     return 0
             else:
-                serve(workbench, experiment_id=args.experiment, port=args.port, open_browser=not args.no_open)
+                serve(workbench, experiment_id=args.experiment, port=args.port, open_browser=not args.no_open, reuse=not args.no_reuse)
                 return 0
         elif cmd == "candidate":
             result = workbench.add_candidate(args.experiment, label=args.label, patch=read_json(args.patch), rationale=args.rationale_file.read_text(encoding="utf-8") if args.rationale_file else args.rationale, parent=args.parent,
@@ -287,6 +361,7 @@ def main(argv=None):
         elif cmd == "config":
             if args.config_action == "show": result = read_config(args.workspace)
             elif args.config_action == "llm": result = configure_llm(args, args.workspace)
+            elif args.config_action == "profiles": result = manage_profiles(args, args.workspace)
             else: result = configure_profile(args, args.workspace)
         elif cmd == "agent":
             from .runner import AgentRunner

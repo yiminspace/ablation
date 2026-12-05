@@ -27,7 +27,8 @@
   <div class="vg-main workbench-shell">
     <aside id="session-history" class="vg-aside session-history" aria-label="会话历史">
       <div class="session-history-heading vg-grp"><h2>会话历史</h2><span class="count" id="session-count">0</span><button class="text-btn" data-action="refresh-sessions" aria-label="刷新会话历史">刷新</button></div>
-      <div class="session-search"><input class="vg-input" id="session-search" type="search" aria-label="搜索会话标题或 ID" placeholder="搜索标题或 ID" autocomplete="off"></div>
+      <div class="session-search"><input class="vg-input" id="session-search" type="search" aria-label="搜索会话标题、标签或 ID" placeholder="搜索标题、标签或 ID" autocomplete="off"></div>
+      <div id="session-label-filters" class="session-label-filters" hidden></div>
       <nav id="session-list" aria-label="历史会话列表"><p class="muted-empty">正在读取会话…</p></nav>
     </aside>
   <main id="main" class="vg-section" tabindex="-1">
@@ -40,20 +41,21 @@
     </section>
     <section id="experiment" hidden>
       <div class="experiment-heading">
-        <div class="heading-row"><div class="experiment-label"><h1 id="experiment-title"></h1><div class="session-identity"><code id="session-id"></code></div></div><nav class="vg-tabs page-tabs" aria-label="实验视图"><button class="vg-tab page-tab" data-tab="diff" aria-current="page">改动</button><button class="vg-tab page-tab" data-tab="discussion">讨论 <span class="count" id="discussion-count" hidden>0</span></button><button class="vg-tab page-tab" data-tab="runs">运行记录 <span class="count" id="runs-count" hidden>0</span></button></nav><div class="button-row"><button class="text-btn detail-link" data-action="experiment-details">实验详情</button><button class="vg-btn btn primary" data-action="run">运行比较</button></div></div>
+        <div class="heading-row"><div class="experiment-label"><h1 id="experiment-title"></h1><div class="session-identity"><code id="session-id"></code><span id="experiment-labels" class="label-pills"></span></div></div><nav class="vg-tabs page-tabs" aria-label="实验视图"><button class="vg-tab page-tab" data-tab="diff" aria-current="page">改动</button><button class="vg-tab page-tab" data-tab="discussion">讨论 <span class="count" id="discussion-count" hidden>0</span></button><button class="vg-tab page-tab" data-tab="runs">运行记录 <span class="count" id="runs-count" hidden>0</span></button></nav><div class="button-row"><button class="text-btn detail-link" data-action="experiment-details">实验详情</button><button class="vg-btn btn primary" data-action="run">运行比较</button></div></div>
       </div>
       <div class="experiment-content">
         <div id="active-jobs" aria-live="polite"></div>
         <section id="diff-view">
           <div class="toolbar review-toolbar">
             <nav class="artifact-nav" aria-label="比较内容"><button class="artifact-tab" data-artifact="prompt-files" aria-pressed="false" hidden>完整源码 Diff</button><button class="artifact-tab" data-artifact="changes" aria-pressed="true">提示词改动</button><button class="artifact-tab" data-artifact="response" aria-pressed="false">输出结果</button></nav>
+            <div class="compare-controls inline-selectors" id="diff-selectors" hidden></div>
             <div class="button-row"><button class="vg-btn btn primary" data-action="review">提交评论 <span class="count" id="draft-count" hidden>0</span></button></div>
           </div>
 
           <div class="workspace-grid"><div class="diff-main"><div id="comparison-status"></div><div id="diff-file" class="diff-file" aria-busy="false"></div><div class="diff-footer"><span>行旁 ＋ 添加评论</span><span id="draft-storage-status">草稿自动保存在当前浏览器</span></div></div></div>
         </section>
         <section id="discussion-view" hidden aria-label="讨论记录"></section>
-        <section id="runs-view" hidden aria-label="运行记录"><div id="run-records"></div><div id="run-log-feed" class="run-log-feed" aria-label="全部回放日志" hidden></div><div id="run-auxiliary"></div></section>
+        <section id="runs-view" hidden aria-label="运行记录"><div id="run-records"></div><div id="run-matrix" class="run-matrix" hidden></div><div id="run-log-feed" class="run-log-feed" aria-label="全部回放日志" hidden></div><div id="run-auxiliary"></div></section>
       </div>
     </section>
   </main>

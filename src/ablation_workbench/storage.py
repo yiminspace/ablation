@@ -8,7 +8,10 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
-from .models import SCHEMA_VERSION, canonical, validate_id
+from .models import SCHEMA_VERSION, canonical, digest, validate_id
+
+BLOB_THRESHOLD_BYTES = 4096
+BLOB_REF_KEY = "$blob"
 
 _locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
@@ -92,10 +95,61 @@ class Store:
         finally:
             thread_lock.release()
 
-    def load(self, experiment_id: str) -> dict:
+    def blob_path(self, experiment_id: str, blob_hash: str) -> Path:
+        if not isinstance(blob_hash, str) or not blob_hash or any(c not in "0123456789abcdef" for c in blob_hash) or len(blob_hash) > 128:
+            raise ValueError("Invalid blob hash")
+        exp_dir = self.experiment_path(experiment_id).parent
+        blobs_dir = exp_dir / "blobs"
+        path = blobs_dir / f"{blob_hash}.json"
+        if (blobs_dir.is_symlink() or path.is_symlink()
+                or not path.resolve().is_relative_to(exp_dir.resolve())):
+            raise ValueError("Blob path escapes experiment directory")
+        return path
+
+    def write_blob(self, experiment_id: str, value: Any, blob_hash: str | None = None) -> str:
+        key = blob_hash or digest(value)
+        path = self.blob_path(experiment_id, key)
+        if not path.exists():
+            atomic_json(path, value)
+        return key
+
+    def read_blob(self, experiment_id: str, blob_hash: str) -> Any:
+        return load_json(self.blob_path(experiment_id, blob_hash))
+
+    def load_raw(self, experiment_id: str) -> dict:
         data = load_json(self.experiment_path(experiment_id))
         if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
             raise ValueError("Unsupported experiment schema version")
+        return data
+
+    def hydrate_run(self, experiment_id: str, run: dict) -> dict:
+        req = run.get("request")
+        if isinstance(req, dict) and set(req.keys()) == {BLOB_REF_KEY} and isinstance(req[BLOB_REF_KEY], str):
+            run = dict(run)
+            run["request"] = self.read_blob(experiment_id, req[BLOB_REF_KEY])
+        return run
+
+    def load(self, experiment_id: str) -> dict:
+        data = self.load_raw(experiment_id)
+        runs = data.get("runs")
+        if isinstance(runs, list):
+            cache: dict[str, Any] = {}
+            hydrated = []
+            changed = False
+            for run in runs:
+                req = run.get("request") if isinstance(run, dict) else None
+                if isinstance(req, dict) and set(req.keys()) == {BLOB_REF_KEY} and isinstance(req[BLOB_REF_KEY], str):
+                    blob_hash = req[BLOB_REF_KEY]
+                    if blob_hash not in cache:
+                        cache[blob_hash] = self.read_blob(experiment_id, blob_hash)
+                    copy_run = dict(run)
+                    copy_run["request"] = cache[blob_hash]
+                    hydrated.append(copy_run)
+                    changed = True
+                else:
+                    hydrated.append(run)
+            if changed:
+                data["runs"] = hydrated
         return data
 
     @staticmethod
@@ -137,7 +191,31 @@ class Store:
     def save(self, experiment: dict, *, bump: bool = True) -> None:
         if bump:
             experiment["revision"] += 1
-        atomic_json(self.experiment_path(experiment["id"]), experiment)
+        eid = experiment["id"]
+        to_write = experiment
+        runs = experiment.get("runs")
+        if isinstance(runs, list) and runs:
+            compact_runs = []
+            deduped = False
+            for run in runs:
+                req = run.get("request") if isinstance(run, dict) else None
+                if isinstance(req, dict) and set(req.keys()) != {BLOB_REF_KEY}:
+                    encoded = json.dumps(req, ensure_ascii=False, allow_nan=False).encode()
+                    if len(encoded) > BLOB_THRESHOLD_BYTES:
+                        req_hash = run.get("request_hash")
+                        if not isinstance(req_hash, str) or not req_hash or any(c not in "0123456789abcdef" for c in req_hash):
+                            req_hash = digest(req)
+                        blob_hash = self.write_blob(eid, req, req_hash)
+                        copy_run = dict(run)
+                        copy_run["request"] = {BLOB_REF_KEY: blob_hash}
+                        compact_runs.append(copy_run)
+                        deduped = True
+                        continue
+                compact_runs.append(run)
+            if deduped:
+                to_write = dict(experiment)
+                to_write["runs"] = compact_runs
+        atomic_json(self.experiment_path(eid), to_write)
 
     def config(self) -> dict:
         path = self.workspace / "config.json"

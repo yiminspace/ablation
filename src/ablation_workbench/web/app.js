@@ -29,8 +29,10 @@
   if (saved?.editor?.anchor && typeof saved.editor.text === 'string') state.editor = saved.editor;
   state.layout = 'split';
   if(['requirements','original'].includes(saved?.grouping))state.grouping=saved.grouping;
-  let sessionQuery = '', lastListAt = 0, listRequest = null;
+  let sessionQuery = '', activeLabelFilter = '', lastListAt = 0, listRequest = null;
   let updateEvents=null, loadedVersion=null, updateRequest=0;
+  const runCache = new Map();
+  const loadingRuns = new Set();
   const basePrefix = location.pathname.startsWith('/_m/ablation') ? '/_m/ablation' : '';
 
   async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
@@ -42,7 +44,13 @@
     if (!response.ok) throw new Error(value.error?.message || value.error || `请求失败（HTTP ${response.status}）`);
     return value;
   }
-  const translation = window.AblationTranslation({api, onChange:updateTranslation, isActive:() => !document.hidden && document.hasFocus() && state.tab==='diff'});
+  const translation = window.AblationTranslation({
+    api,
+    onChange: updateTranslation,
+    isActive: () => !document.hidden && document.hasFocus() && state.tab==='diff',
+    llmConfigured: () => state.config.llm === undefined ? true : Boolean(state.config.llm.configured),
+    defaultLlmAvailable: () => Boolean(state.config.llm?.default_available),
+  });
   function updateTranslation(event) {
     if(!state.diff)return;
     if(!event?.progress){renderDiff();return;}
@@ -181,24 +189,118 @@
     button.setAttribute('aria-label',open?'收起会话历史':'展开会话历史');
     button.title=open?'收起会话历史':'展开会话历史';
   }
+  function formatLabels(labels) {
+    if (!labels || typeof labels !== 'object') return [];
+    const priority = ['ticket', 'pr', 'case_id', 'branch'];
+    return Object.entries(labels)
+      .filter(([, v]) => v !== '' && v != null)
+      .sort(([a], [b]) => {
+        const ia = priority.indexOf(a), ib = priority.indexOf(b);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+      });
+  }
+  function renderLabelPills(labels, limit = 4) {
+    const entries = formatLabels(labels);
+    if (!entries.length) return '';
+    return entries.slice(0, limit).map(([k, v]) => `<span class="label-pill" title="${esc(`${k}=${v}`)}">${esc(k === 'ticket' || k === 'pr' ? v : `${k}=${v}`)}</span>`).join('');
+  }
   function renderSessions() {
     if(!lastListAt)return;
     const query=sessionQuery.trim().toLocaleLowerCase();
-    const sessions=state.experiments.filter(e=>`${e.title || ''} ${e.id}`.toLocaleLowerCase().includes(query));
+    const labelCounts = new Map();
+    for (const e of state.experiments) {
+      for (const [k, v] of formatLabels(e.labels)) {
+        const pair = `${k}=${v}`;
+        labelCounts.set(pair, (labelCounts.get(pair) || 0) + 1);
+      }
+    }
+    const filterHost = $('#session-label-filters');
+    if (filterHost) {
+      const topLabels = [...labelCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 8);
+      filterHost.hidden = !topLabels.length;
+      if (topLabels.length) {
+        filterHost.innerHTML = (activeLabelFilter ? `<button class="label-filter-chip clear" data-label-filter="">清除筛选</button>` : '') +
+          topLabels.map(([pair, count]) => {
+            const [, val] = pair.split('=');
+            const active = activeLabelFilter === pair;
+            return `<button class="label-filter-chip${active ? ' on' : ''}" data-label-filter="${esc(pair)}" aria-pressed="${active}" title="${esc(pair)}">${esc(val || pair)} <span>${count}</span></button>`;
+          }).join('');
+      }
+    }
+    const sessions=state.experiments.filter(e=>{
+      if (activeLabelFilter) {
+        const idx = activeLabelFilter.indexOf('=');
+        const fk = activeLabelFilter.slice(0, idx), fv = activeLabelFilter.slice(idx + 1);
+        if ((e.labels || {})[fk] !== fv) return false;
+      }
+      if (!query) return true;
+      const labelText = Object.entries(e.labels || {}).map(([k, v]) => `${k}=${v} ${v}`).join(' ');
+      return `${e.title || ''} ${e.id} ${labelText}`.toLocaleLowerCase().includes(query);
+    });
     $('#session-count').textContent=state.experiments.length;
     const markup=sessions.length?`<ul class="session-list">${sessions.map(e=>{
       const selected=e.id===state.experiment?.id;
       const count=selected?state.experiment.runs.length:e.run_count || 0;
-      return `<li><button class="vg-row session-entry${selected?' on':''}" data-select-experiment="${esc(e.id)}" ${selected?'aria-current="page"':''}><strong>${esc(e.title || '未命名会话')}</strong><code>${esc(e.id)}</code><span class="session-entry-meta"><span>${esc(formatTime(e.created_at))}</span><span>${count} 次回放</span></span></button></li>`;
-    }).join('')}</ul>`:`<p class="muted-empty">${query?'没有匹配的会话。':'暂无会话。导入请求或日志开始实验。'}</p>`;
+      const passed=e.passed_run_count || 0, failed=e.failed_run_count || 0;
+      const pills = renderLabelPills(e.labels, 2);
+      const runStat = count ? `${count} 次回放${passed || failed ? ` · ${passed}✓${failed ? ` ${failed}✗` : ''}` : ''}` : '0 次回放';
+      return `<li><button class="vg-row session-entry${selected?' on':''}" data-select-experiment="${esc(e.id)}" ${selected?'aria-current="page"':''}><strong>${esc(e.title || '未命名会话')}</strong>${pills ? `<span class="session-entry-labels">${pills}</span>` : ''}<code>${esc(e.id)}</code><span class="session-entry-meta"><span>${esc(formatTime(e.created_at))}</span><span>${esc(runStat)}</span></span></button></li>`;
+    }).join('')}</ul>`:`<p class="muted-empty">${query || activeLabelFilter?'没有匹配的会话。':'暂无会话。导入请求或日志开始实验。'}</p>`;
     const list=$('#session-list'),focused=document.activeElement?.dataset.selectExperiment;
     if(list.innerHTML!==markup){list.innerHTML=markup;if(focused)$$('[data-select-experiment]',list).find(el=>el.dataset.selectExperiment===focused)?.focus({preventScroll:true});}
+  }
+  function runCacheKey(expId, run, fallbackRevision) {
+    return `${expId}|${run.id}|${run.recorded_revision ?? run.completed_at ?? fallbackRevision}`;
+  }
+  function hydrateCachedRuns(experiment) {
+    if (!experiment?.runs) return experiment;
+    experiment.runs = experiment.runs.map(run => {
+      if (!run.slim) return run;
+      const cached = runCache.get(runCacheKey(experiment.id, run, experiment.revision));
+      return cached || run;
+    });
+    return experiment;
+  }
+  async function ensureRunLoaded(runId) {
+    const exp = state.experiment;
+    if (!exp) return;
+    const idx = exp.runs.findIndex(r => r.id === runId);
+    if (idx === -1) return;
+    const run = exp.runs[idx];
+    const toLoad = [];
+    const queueIfNeeded = item => {
+      if (!item?.slim) return;
+      const key = runCacheKey(exp.id, item, exp.revision);
+      if (runCache.has(key) || loadingRuns.has(key)) return;
+      loadingRuns.add(key);
+      toLoad.push({id: item.id, key});
+    };
+    queueIfNeeded(run);
+    if (run.parent_run_id) {
+      queueIfNeeded(exp.runs.find(r => r.id === run.parent_run_id));
+    }
+    if (!toLoad.length) return;
+    try {
+      const loaded = await Promise.all(toLoad.map(entry => api(`/api/experiments/${encodeURIComponent(exp.id)}/runs/${encodeURIComponent(entry.id)}`).then(full => ({entry, full}))));
+      if (state.experiment?.id !== exp.id) return;
+      for (const {entry, full} of loaded) {
+        runCache.set(entry.key, full);
+        runCache.set(runCacheKey(exp.id, full, state.experiment.revision), full);
+        const pos = state.experiment.runs.findIndex(r => r.id === full.id);
+        if (pos !== -1) state.experiment.runs[pos] = full;
+      }
+      if (drawerRunId === runId && $('#run-drawer').open) renderRunDrawer();
+    } catch (error) {
+      toast(objectMessage(error));
+    } finally {
+      for (const entry of toLoad) loadingRuns.delete(entry.key);
+    }
   }
   async function selectExperiment(experimentId, updateURL=true) {
     const sequence=++state.requestSequence;
     globalStatus('');
     try {
-      const experiment=await api(`/api/experiments/${encodeURIComponent(experimentId)}`);
+      const experiment=hydrateCachedRuns(await api(`/api/experiments/${encodeURIComponent(experimentId)}?slim=1`));
       if (sequence!==state.requestSequence) return;
       const changedSession=state.experiment?.id!==experiment.id;
       if(changedSession)closeRunDrawer();
@@ -206,15 +308,18 @@
       if(changedSession){state.tab='diff';$('#main').scrollTop=0;}
       const params=new URL(location.href).searchParams;
       const requestedRun=updateURL?null:params.get('run');
+      const requestedTab=updateURL?null:params.get('tab');
+      const requestedArtifact=updateURL?null:params.get('artifact');
       const targetRun=requestedRun?experiment.runs?.find(r=>r.id===requestedRun):null;
       const requestedCandidate=updateURL?null:(params.get('candidate') || targetRun?.candidate),requestedScenario=updateURL?null:(params.get('scenario') || targetRun?.scenario);
-      state.base='baseline';state.candidate=experiment.candidates?.some(c=>c.id===requestedCandidate)?requestedCandidate:experiment.candidates?.at(-1)?.id || 'baseline';state.scenario=experiment.scenarios?.some(s=>s.id===requestedScenario)?requestedScenario:experiment.runs?.findLast(r=>r.candidate===state.candidate)?.scenario || 'original';state.artifact=defaultPromptArtifact();state.diff=null;state.diffKey='';state.expanded=false;
+      state.base='baseline';state.candidate=experiment.candidates?.some(c=>c.id===requestedCandidate)?requestedCandidate:experiment.candidates?.at(-1)?.id || 'baseline';state.scenario=experiment.scenarios?.some(s=>s.id===requestedScenario)?requestedScenario:experiment.runs?.findLast(r=>r.candidate===state.candidate)?.scenario || 'original';state.artifact=(requestedArtifact && Object.hasOwn(artifacts, requestedArtifact) && (requestedArtifact !== 'prompt-files' || currentPromptFiles().length))?requestedArtifact:defaultPromptArtifact();state.diff=null;state.diffKey='';state.expanded=false;
       state.followLatest=state.candidate===latestCandidateId()&&!requestedCandidate;
       if(updateURL)clearLineAnchor();else restoreLineAnchor();
-      if (updateURL) { const u=new URL(location.href);u.searchParams.set('experiment',experiment.id);u.searchParams.delete('candidate');u.searchParams.delete('scenario');u.searchParams.delete('run');history.pushState({},'',u); }
+      if (updateURL) { const u=new URL(location.href);u.searchParams.set('experiment',experiment.id);u.searchParams.delete('candidate');u.searchParams.delete('scenario');u.searchParams.delete('run');u.searchParams.delete('tab');u.searchParams.delete('artifact');history.pushState({},'',u); }
       $('#empty-state').hidden=true; $('#experiment').hidden=false;
       if(document.body.classList.contains('history-open')&&!state.experiments.some(e=>e.id===experiment.id))refreshList().catch(error=>toast(error.message));
       if(targetRun)state.tab='runs';
+      else if(requestedTab && ['diff','discussion','runs'].includes(requestedTab))state.tab=requestedTab;
       renderExperiment();
       if(targetRun){
         const batchGroup=targetRun.batch_id || targetRun.id;
@@ -224,6 +329,83 @@
       }
       await loadDiff();
     } catch (error) { globalStatus(error.message); if(!state.experiment) $('#empty-state').hidden=false; }
+  }
+  function renderDiffSelectors() {
+    const e = state.experiment;
+    const wrap = $('#diff-selectors');
+    if (!e || !wrap) return;
+    const candidates = (e.candidates || []).filter(c => c.id !== 'baseline');
+    const scenarios = e.scenarios || [];
+    const showCand = candidates.length > 1;
+    const showScen = scenarios.length > 1;
+    wrap.hidden = !showCand && !showScen;
+    if (wrap.hidden) {
+      if (wrap.innerHTML) wrap.innerHTML = '';
+      return;
+    }
+    const parts = [];
+    if (showCand) {
+      const opts = candidates.map((c, i) => `<option value="${esc(c.id)}"${c.id === state.candidate ? ' selected' : ''}>${esc(`v${i + 1} · ${c.label || c.id}`)}</option>`).join('');
+      parts.push(`<label><span>版本</span><select id="diff-version-select" data-diff-select="candidate" aria-label="选择候选版本">${opts}</select></label>`);
+    }
+    if (showScen) {
+      const opts = scenarios.map(s => `<option value="${esc(s.id)}"${s.id === state.scenario ? ' selected' : ''}>${esc(s.label || s.id)}</option>`).join('');
+      parts.push(`<label><span>场景</span><select id="diff-scenario-select" data-diff-select="scenario" aria-label="选择场景">${opts}</select></label>`);
+    }
+    const markup = parts.join('');
+    if (wrap.innerHTML !== markup) wrap.innerHTML = markup;
+    const cs = $('#diff-version-select'); if (cs) cs.value = state.candidate;
+    const ss = $('#diff-scenario-select'); if (ss) ss.value = state.scenario;
+  }
+  function renderRunMatrix() {
+    const host = $('#run-matrix');
+    const e = state.experiment;
+    if (!host || !e) return;
+    const runs = e.runs || [];
+    const candidates = e.candidates || [];
+    const scenarios = e.scenarios || [];
+    const usedCandidates = candidates.filter(c => runs.some(r => r.candidate === c.id));
+    const usedScenarios = scenarios.filter(s => runs.some(r => r.scenario === s.id));
+    if (!runs.length || (usedCandidates.length <= 1 && usedScenarios.length <= 1)) {
+      host.hidden = true;
+      host.innerHTML = '';
+      return;
+    }
+    const cells = new Map();
+    for (const run of runs) {
+      const key = `${run.scenario}|${run.candidate}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(run);
+    }
+    const headerCells = usedCandidates.map(c => {
+      const title = c.id === 'baseline' ? '原提示词' : `${candidateVersion(c.id)} · ${c.label || c.id}`;
+      return `<div class="matrix-head" role="columnheader" title="${esc(title)}">${esc(title)}</div>`;
+    }).join('');
+    const bodyRows = usedScenarios.map(s => {
+      const sLabel = s.label || s.id;
+      const cellsMarkup = usedCandidates.map(c => {
+        const items = cells.get(`${s.id}|${c.id}`) || [];
+        if (!items.length) return '<div class="matrix-slot matrix-empty" role="gridcell">—</div>';
+        let passed = 0, failed = 0, errored = 0, unscored = 0, active = 0;
+        for (const r of items) {
+          if (activeStatus(r.status)) active++;
+          else if (r.error || ['error', 'failed', 'interrupted', 'timed_out'].includes(r.status)) errored++;
+          else if (r.passed === true) passed++;
+          else if (r.passed === false) failed++;
+          else unscored++;
+        }
+        const total = items.length;
+        const firstBad = items.find(r => r.error || ['error', 'failed', 'interrupted', 'timed_out'].includes(r.status) || r.passed === false);
+        const target = firstBad || items.at(-1);
+        const tone = active ? 'pending' : (errored || failed) ? (passed ? 'warn' : 'error') : passed ? 'success' : 'neu';
+        const text = active ? `运行中 ${active}/${total}` : errored ? `${passed}/${total} (${errored}错)` : (passed || failed) ? `${passed}/${total}` : `${total} 未评分`;
+        const tip = `通过 ${passed} · 未通过 ${failed} · 错误 ${errored} · 未评分 ${unscored}`;
+        return `<div class="matrix-slot" role="gridcell"><button class="matrix-cell ${tone}" data-run-detail="${esc(target.id)}"${firstBad ? ' data-run-initial-view="checks"' : ''} title="${esc(tip)}">${esc(text)}</button></div>`;
+      }).join('');
+      return `<div class="matrix-row" role="row"><div class="matrix-scenario" role="rowheader" title="${esc(sLabel)}">${esc(sLabel)}</div>${cellsMarkup}</div>`;
+    }).join('');
+    host.hidden = false;
+    host.innerHTML = `<div class="run-matrix-scroll"><div class="run-matrix-grid" role="grid" aria-label="候选与场景通过率矩阵" style="--matrix-cols:${usedCandidates.length}"><div class="matrix-row matrix-header-row" role="row"><div class="matrix-head matrix-corner" role="columnheader">场景 \\ 候选</div>${headerCells}</div>${bodyRows}</div></div>`;
   }
   function renderExperiment() {
     const e=state.experiment; if(!e) return;
@@ -235,10 +417,14 @@
     document.title=`${e.title || e.id} · Ablation`;
     $('#experiment-title').textContent=e.title || '未命名实验';
     $('#experiment-title').title=e.title || e.id;
-    $('#session-id').textContent=e.id;$('#session-id').title=e.id;renderSessions();
+    $('#session-id').textContent=e.id;$('#session-id').title=e.id;
+    const labelHost = $('#experiment-labels');
+    if (labelHost) labelHost.innerHTML = renderLabelPills(e.labels, 6);
+    renderSessions();
+    renderDiffSelectors();
 
     $('#discussion-count').textContent=e.reviews?.length || 0; $('#discussion-count').hidden=!e.reviews?.length; $('#runs-count').textContent=e.runs?.length || 0;$('#runs-count').hidden=!e.runs?.length;
-    updateDraftCount(); renderJobs(); renderDiscussion(); renderRuns(); renderRunLogFeed();
+    updateDraftCount(); renderJobs(); renderDiscussion(); renderRuns(); renderRunMatrix(); renderRunLogFeed();
     $$('[data-artifact]').forEach(el=>{el.setAttribute('aria-pressed',String(el.dataset.artifact===state.artifact));if(el.dataset.artifact==='prompt-files')el.hidden=!currentPromptFiles().length;});
     $$('[data-layout]').forEach(el => el.setAttribute('aria-pressed',String(el.dataset.layout===state.layout)));
     switchTab(state.tab);renderRunDrawer();
@@ -260,7 +446,7 @@
     return `<div class="effect-summary"><span class="effect-dot" aria-hidden="true"></span><span>${esc(text)}</span>${state.artifact==='response'?'':'<button class="text-btn" data-artifact="response">查看输出</button>'}</div>`;
   }
   function runMetrics(run) {
-    const info=globalThis.AblationMessages.runInfo(run);
+    const info=run.slim ? {model: run.model || '', tokens: Number.isInteger(run.tokens) ? run.tokens : null} : globalThis.AblationMessages.runInfo(run);
     const elapsed=Number.isFinite(run.elapsed_ms)?(run.elapsed_ms>=1000?(run.elapsed_ms/1000).toFixed(1)+' 秒':Math.round(run.elapsed_ms)+' ms'):'';
     return [info.model,elapsed,info.tokens===null?'':info.tokens.toLocaleString()+' tokens'].filter(Boolean);
   }
@@ -808,12 +994,16 @@
     continuationBadge.textContent=continuationCount || '';
     continuationTab.title=continuationCount?`本条回放链包含 ${continuationCount} 次续接`:'本条回放尚无续接';
     continuationTab.setAttribute('aria-label',continuationCount?`续接记录，${continuationCount} 次续接`:'续接记录');
-    const signature=JSON.stringify([run.id,run.parent_run_id,run.status,run.completed_at,run.recorded_revision,run.checks,run.error,run.external_evidence]);
+    const signature=JSON.stringify([run.id,run.parent_run_id,run.status,run.completed_at,run.recorded_revision,run.checks,run.error,run.external_evidence,Boolean(run.slim)]);
     const host=$('#run-drawer-messages');
     if(drawerView==='messages' && host.dataset.signature!==signature) {
       globalThis.AblationMessages.clear();host.replaceChildren();
-      globalThis.AblationMessages.mount(host,run,{scrollTop:drawerTargetTool===undefined?drawerMemory.get(drawerMemoryKey())?.positions.messages:undefined,targetTool:drawerTargetTool});
-      drawerTargetTool=undefined;
+      if (run.slim) {
+        host.innerHTML = '<p class="muted-empty">正在加载回放详情…</p>';
+      } else {
+        globalThis.AblationMessages.mount(host,run,{scrollTop:drawerTargetTool===undefined?drawerMemory.get(drawerMemoryKey())?.positions.messages:undefined,targetTool:drawerTargetTool});
+        drawerTargetTool=undefined;
+      }
       host.dataset.signature=signature;
     }
     if(drawerView==='checks' && $('#run-drawer-checks').dataset.signature!==signature) {
@@ -824,8 +1014,11 @@
       $('#run-drawer-continuation').innerHTML=globalThis.AblationRunResults.renderContinuation(run,state.experiment.runs);
     }
     if(drawerView==='raw' && $('#run-drawer-raw').dataset.signature!==signature) {
-      $('#run-drawer-raw').innerHTML=`<pre class="run-raw-json">${esc(json(run))}</pre>`;
+      $('#run-drawer-raw').innerHTML=run.slim ? '<p class="muted-empty">正在加载完整 JSON…</p>' : `<pre class="run-raw-json">${esc(json(run))}</pre>`;
       $('#run-drawer-raw').dataset.signature=signature;
+    }
+    if (run.slim || (run.parent_run_id && state.experiment.runs.find(r => r.id === run.parent_run_id)?.slim)) {
+      ensureRunLoaded(run.id);
     }
   }
   function runDetails(runId,view,{focus=true}={}) {
@@ -853,6 +1046,7 @@
       $(`#run-drawer-surface .run-drawer-tabs [data-run-view="${name}"]`).setAttribute('aria-selected',String(name===drawerView));
     }
     renderRunDrawer();restoreDrawerPosition();
+    ensureRunLoaded(runId);
     if(opening)animateRunDrawer();
     if(!opening&&focus)(pickerWasOpen?$('#run-drawer-all'):liveBookmarks().find(button=>button.dataset.runDetail===runId))?.focus({preventScroll:true});
     const run=state.experiment.runs.find(item=>item.id===runId);
@@ -863,10 +1057,10 @@
   async function refreshSelected() {
     if(!state.experiment)return;
     const expId=state.experiment.id;
-    const results=await Promise.allSettled([api(`/api/experiments/${encodeURIComponent(expId)}`),api('/api/jobs')]);
+    const results=await Promise.allSettled([api(`/api/experiments/${encodeURIComponent(expId)}?slim=1`),api('/api/jobs')]);
     if(expId!==state.experiment?.id)return;
     if(results[1].status==='fulfilled')state.jobs=results[1].value.jobs || [];
-    if(results[0].status==='fulfilled')state.experiment=results[0].value;
+    if(results[0].status==='fulfilled')state.experiment=hydrateCachedRuns(results[0].value);
     renderExperiment();await loadDiff();
   }
   async function poll() {
@@ -877,7 +1071,7 @@
       const experiment=state.experiment,sequence=state.requestSequence;
       const results=await Promise.allSettled([
         api('/api/jobs'),
-        experiment?api(`/api/experiments/${encodeURIComponent(experiment.id)}?revision=${encodeURIComponent(experiment.revision)}`):Promise.resolve(null)
+        experiment?api(`/api/experiments/${encodeURIComponent(experiment.id)}?revision=${encodeURIComponent(experiment.revision)}&slim=1`):Promise.resolve(null)
       ]);
       if(sequence!==state.requestSequence||experiment?.id!==state.experiment?.id)return;
       if(results[0].status==='fulfilled') {
@@ -885,7 +1079,7 @@
         if(signature!==state.lastJobs){state.jobs=jobs;state.lastJobs=signature;if(state.experiment){renderJobs();if(!editing())renderRuns();else state.deferred=true;}}
       }
       const latest=results[1].status==='fulfilled'?results[1].value:null;
-      if(latest?.id===experiment?.id&&latest?.revision>state.experiment?.revision){state.experiment=latest;renderRunLogFeed();if(editing())state.deferred=true;else{renderExperiment();await loadDiff();}}
+      if(latest?.id===experiment?.id&&latest?.revision>state.experiment?.revision){state.experiment=hydrateCachedRuns(latest);renderRunMatrix();renderRunLogFeed();if(editing())state.deferred=true;else{renderExperiment();await loadDiff();}}
     } finally {pollRunning=false;}
   }
   async function createDemo(button) {
@@ -902,6 +1096,7 @@
     try {
       if(!$('#run-drawer-picker').hidden&&!$('#run-drawer-picker').contains(button)&&action!=='toggle-run-picker'&&!button.dataset.runDetail)setRunPicker(false);
       if(button.dataset.selectExperiment){const wasOpen=document.body.classList.contains('history-open');closeModal();setHistoryOpen(false);await selectExperiment(button.dataset.selectExperiment);if(wasOpen)$('#main').focus({preventScroll:true});return;}
+      if(button.hasAttribute('data-label-filter')){activeLabelFilter = activeLabelFilter === button.dataset.labelFilter ? '' : button.dataset.labelFilter; renderSessions(); return;}
       if(button.dataset.viewCandidate){viewCandidateVersion(button.dataset.viewCandidate);renderExperiment();await loadDiff();return;}
       if(button.dataset.tab){if(button.dataset.tab==='diff'){showLatestCandidate();renderExperiment();await loadDiff();}else switchTab(button.dataset.tab);return;}
       if(button.dataset.artifact){clearLineAnchor();state.snapshotReview=null;state.artifact=button.dataset.artifact;state.expanded=false;renderExperiment();await loadDiff();return;}
@@ -946,6 +1141,14 @@
         case 'experiment-details':experimentDetails();break;
 
         case 'updates':await updatesModal();break;
+        case 'inherit-llm': {
+          button.disabled = true;
+          state.config = await api('/api/config/inherit-llm', {});
+          toast('已复用公共工作区翻译模型配置，正在翻译…');
+          renderDiff();
+          translation.retryAuto();
+          break;
+        }
         case 'reload-ui':persist();location.reload();break;
         case 'close-modal':closeModal();break;
         case 'retry-diff':await loadDiff();break;
@@ -1089,6 +1292,27 @@
   $('#modal').addEventListener('cancel',event=>{if(state.busy){event.preventDefault();return;}state.modal=null;});
   $('#modal').addEventListener('close',()=>{state.modal=null;if(state.deferred){state.deferred=false;renderExperiment();loadDiff();}});
   document.addEventListener('focusout',()=>setTimeout(()=>{if(state.deferred&&!editing()){state.deferred=false;renderExperiment();loadDiff();}},0));
+  $('#diff-selectors')?.addEventListener('change', async event => {
+    const select = event.target.closest('select[data-diff-select]');
+    if (!select) return;
+    if (select.dataset.diffSelect === 'candidate') {
+      const next = select.value;
+      if (!next || next === state.candidate) return;
+      viewCandidateVersion(next, {preserveScenario: true});
+      renderExperiment();
+      await loadDiff();
+    } else if (select.dataset.diffSelect === 'scenario') {
+      const next = select.value;
+      if (!next || next === state.scenario) return;
+      clearLineAnchor();
+      state.snapshotReview = null;
+      state.scenario = next;
+      state.expanded = false;
+      updateCandidateURL(true);
+      renderExperiment();
+      await loadDiff();
+    }
+  });
   window.addEventListener('hashchange',()=>{restoreLineAnchor();if(state.experiment){switchTab('diff');renderExperiment();loadDiff();}});
   window.addEventListener('popstate',()=>{const exp=new URL(location.href).searchParams.get('experiment');if(exp)selectExperiment(exp,false);});
   window.addEventListener('beforeunload',()=>persist());
@@ -1106,7 +1330,7 @@
       globalStatus(`无法读取工作区：${error.message}`);
     });
     const startup=Promise.allSettled([
-      refreshConfig(),
+      refreshConfig().then(()=>{if(state.diff)renderDiff();}),
       refreshJobs().then(()=>{if(state.experiment){renderJobs();if(!editing())renderRuns();}}),
       refreshUpdateInfo(),
       checkServerVersion()
