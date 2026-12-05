@@ -81,6 +81,7 @@
     return `<details class="run-check-result"${summary.passed === false ? ' open' : ''}><summary><span class="vg-state badge neu ${tone}">${status}</span><strong>${esc(summary.title)}</strong></summary><div class="run-check-detail"><p class="run-check-reason">${esc(summary.reason)}</p><dl class="run-check-values"><dt>期望</dt><dd><pre>${esc(summary.expected)}</pre></dd><dt>实际</dt><dd><pre>${esc(summary.actual)}</pre></dd></dl><button class="text-btn" data-run-check-output="${index}" data-check-tool="${esc(summary.toolName)}">查看对应模型输出</button><details class="preview-details"><summary>原始断言记录</summary><pre>${esc(JSON.stringify(check, null, 2))}</pre></details></div></details>`;
   }
   function toolCalls(run = {}) {
+    if(Array.isArray(run.tool_calls))return run.tool_calls;
     const response=run.response || {};
     if(Array.isArray(response.output))return response.output.filter(item=>item.type==='function_call').map(item=>({id:item.call_id,name:item.name}));
     return (response.choices?.[0]?.message?.tool_calls || []).map(item=>({id:item.id,name:item.function?.name}));
