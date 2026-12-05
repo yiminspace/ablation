@@ -32,6 +32,7 @@
   let sessionQuery = '', activeLabelFilter = '', lastListAt = 0, listRequest = null;
   let updateEvents=null, loadedVersion=null, updateRequest=0;
   const runCache = new Map();
+  const loadingRuns = new Set();
   const basePrefix = location.pathname.startsWith('/_m/ablation') ? '/_m/ablation' : '';
 
   async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
@@ -248,11 +249,14 @@
     const list=$('#session-list'),focused=document.activeElement?.dataset.selectExperiment;
     if(list.innerHTML!==markup){list.innerHTML=markup;if(focused)$$('[data-select-experiment]',list).find(el=>el.dataset.selectExperiment===focused)?.focus({preventScroll:true});}
   }
+  function runCacheKey(expId, run, fallbackRevision) {
+    return `${expId}|${run.id}|${run.recorded_revision ?? run.completed_at ?? fallbackRevision}`;
+  }
   function hydrateCachedRuns(experiment) {
     if (!experiment?.runs) return experiment;
     experiment.runs = experiment.runs.map(run => {
       if (!run.slim) return run;
-      const cached = runCache.get(`${experiment.id}|${run.id}|${experiment.revision}`);
+      const cached = runCache.get(runCacheKey(experiment.id, run, experiment.revision));
       return cached || run;
     });
     return experiment;
@@ -263,26 +267,33 @@
     const idx = exp.runs.findIndex(r => r.id === runId);
     if (idx === -1) return;
     const run = exp.runs[idx];
-    const cacheKey = `${exp.id}|${runId}|${exp.revision}`;
     const toLoad = [];
-    if (run.slim && !runCache.has(cacheKey)) toLoad.push(runId);
+    const queueIfNeeded = item => {
+      if (!item?.slim) return;
+      const key = runCacheKey(exp.id, item, exp.revision);
+      if (runCache.has(key) || loadingRuns.has(key)) return;
+      loadingRuns.add(key);
+      toLoad.push({id: item.id, key});
+    };
+    queueIfNeeded(run);
     if (run.parent_run_id) {
-      const parent = exp.runs.find(r => r.id === run.parent_run_id);
-      const parentKey = `${exp.id}|${run.parent_run_id}|${exp.revision}`;
-      if (parent?.slim && !runCache.has(parentKey)) toLoad.push(run.parent_run_id);
+      queueIfNeeded(exp.runs.find(r => r.id === run.parent_run_id));
     }
     if (!toLoad.length) return;
     try {
-      const loaded = await Promise.all(toLoad.map(id => api(`/api/experiments/${encodeURIComponent(exp.id)}/runs/${encodeURIComponent(id)}`)));
+      const loaded = await Promise.all(toLoad.map(entry => api(`/api/experiments/${encodeURIComponent(exp.id)}/runs/${encodeURIComponent(entry.id)}`).then(full => ({entry, full}))));
       if (state.experiment?.id !== exp.id) return;
-      for (const full of loaded) {
-        runCache.set(`${exp.id}|${full.id}|${state.experiment.revision}`, full);
+      for (const {entry, full} of loaded) {
+        runCache.set(entry.key, full);
+        runCache.set(runCacheKey(exp.id, full, state.experiment.revision), full);
         const pos = state.experiment.runs.findIndex(r => r.id === full.id);
         if (pos !== -1) state.experiment.runs[pos] = full;
       }
       if (drawerRunId === runId && $('#run-drawer').open) renderRunDrawer();
     } catch (error) {
       toast(objectMessage(error));
+    } finally {
+      for (const entry of toLoad) loadingRuns.delete(entry.key);
     }
   }
   async function selectExperiment(experimentId, updateURL=true) {
@@ -1005,6 +1016,9 @@
     if(drawerView==='raw' && $('#run-drawer-raw').dataset.signature!==signature) {
       $('#run-drawer-raw').innerHTML=run.slim ? '<p class="muted-empty">正在加载完整 JSON…</p>' : `<pre class="run-raw-json">${esc(json(run))}</pre>`;
       $('#run-drawer-raw').dataset.signature=signature;
+    }
+    if (run.slim || (run.parent_run_id && state.experiment.runs.find(r => r.id === run.parent_run_id)?.slim)) {
+      ensureRunLoaded(run.id);
     }
   }
   function runDetails(runId,view,{focus=true}={}) {

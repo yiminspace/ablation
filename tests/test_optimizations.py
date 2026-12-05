@@ -93,7 +93,7 @@ class OptimizationTests(unittest.TestCase):
             "schema_version": 1,
             "profiles": {"fixture": {"base_url": "http://127.0.0.1:1"}},
         }))
-        exp = self.workbench.import_source({"kind": "request", "data": {"model": "m", "input": "x" * 6000}})
+        exp = self.workbench.import_source({"kind": "request", "data": {"model": "m", "input": "x" * 6000}, "response": {"output_text": "imported historical response"}})
         with patch("ablation_workbench.engine.replay_request", return_value={"status": "completed", "response": {"output": []}, "elapsed_ms": 10}):
             res = self.workbench.run(exp["id"], candidates=["baseline"], scenarios=["original"], repeats=1, profile="fixture")
         run_id = res["runs"][0]["id"]
@@ -102,6 +102,7 @@ class OptimizationTests(unittest.TestCase):
             slim = json.load(resp)
         self.assertTrue(slim["slim"])
         self.assertNotIn("request", slim["runs"][0])
+        self.assertEqual(slim["baseline"]["response"], {"output_text": "imported historical response"})
 
         with urlopen(f"{base}{BASE_PATH}/api/experiments/{exp['id']}/runs/{run_id}") as resp:
             run = json.load(resp)

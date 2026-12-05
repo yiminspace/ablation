@@ -378,7 +378,10 @@ class Workbench:
             result["synthetic"] = raw["synthetic"]
         result["updated_at"] = self._experiment_updated_at(raw)
         result["source"] = {k: v for k, v in (raw.get("source") or {}).items() if k != "evidence"}
-        result["baseline"] = {"hash": raw["baseline"]["hash"]}
+        baseline_slim: dict[str, Any] = {"hash": raw["baseline"]["hash"]}
+        if "response" in raw["baseline"]:
+            baseline_slim["response"] = raw["baseline"]["response"]
+        result["baseline"] = baseline_slim
         result["runs"] = [self._slim_run(run) for run in raw.get("runs", [])]
         result["slim"] = True
         return result
