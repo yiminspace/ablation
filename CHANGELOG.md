@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v0.12.0 (2026-12-05)
+
+### Bug Fixes
+
+- Preserve baseline response in slim payload and reload open run drawer
+  ([#32](https://github.com/yiminspace/ablation/pull/32),
+  [`ede14ad`](https://github.com/yiminspace/ablation/commit/ede14ad3b1e0e27cdffe9657a0a0361a9681e896))
+
+### Features
+
+- Optimize storage deduplication, slim API, CLI views and GUI workflow
+  ([#32](https://github.com/yiminspace/ablation/pull/32),
+  [`ede14ad`](https://github.com/yiminspace/ablation/commit/ede14ad3b1e0e27cdffe9657a0a0361a9681e896))
+
+
 ## v0.11.0 (2026-12-04)
 
 ### Features
