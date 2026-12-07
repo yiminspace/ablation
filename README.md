@@ -4,7 +4,7 @@ A local prompt debugging workbench. Import a model request or captured log, chan
 
 The CLI and browser GUI share one experiment store. The optional Agent skill uses conversation context to find the source; users can simply ask **“Use ablation to investigate this request.”** Import request files, exported logs, or HTTP captures, and configure field mappings for your source format.
 
-[中文说明](README.zh-CN.md) · [Interface contract](docs/implementation-contract.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[中文说明](README.zh-CN.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
 ## Install
 
@@ -219,4 +219,4 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Tests use synthetic fixtures and local source, model, and Agent substitutes. They do not establish compatibility with a particular live data service, model account, or desktop chat integration. Browser verification and release review details belong in `docs/release-review.md`.
+Tests use synthetic fixtures and local source, model, and Agent substitutes. They do not establish compatibility with a particular live data service, model account, or desktop chat integration.

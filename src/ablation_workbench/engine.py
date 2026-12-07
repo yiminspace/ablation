@@ -17,6 +17,7 @@ from .sources import configured_secrets, env_value, normalize_source, profile_fo
 from .storage import Store, atomic_json, load_json
 
 ARTIFACTS = {"changes", "prompt", "input", "request", "response", "checks", "source", "prompt-files"}
+SCENARIO_ORIGINS = ("synthetic", "source", "real", "derived")
 
 
 def writable_intent() -> None:
@@ -564,7 +565,7 @@ class Workbench:
         writable_intent()
         if not isinstance(label, str) or not label.strip() or not isinstance(description, str) or not description.strip():
             raise ValueError("Scenario label and a description of its conditions are required")
-        if origin not in {"synthetic", "source", "real", "derived"}:
+        if origin not in SCENARIO_ORIGINS:
             raise ValueError("Scenario origin must be synthetic, source, real or derived")
         with self.store.lock(experiment_id):
             experiment = self._load(experiment_id)
@@ -1034,6 +1035,8 @@ class Workbench:
                 validate_checks(run["check_definitions"])
                 if run["status"] == "completed":
                     require(run["checks"] == evaluate_checks(run["response"], run["check_definitions"]), "checks differ from saved evaluation definition")
+                else:
+                    require(run["checks"] == [], "unfinished or failed run cannot retain check results")
             seen_runs[run["id"]] = run
             require("response" in run and isinstance(run.get("checks"), list), "run response or checks are missing")
             require(run.get("passed") is None or isinstance(run.get("passed"), bool), "run passed must be boolean or null")

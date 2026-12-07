@@ -10,8 +10,20 @@ import time
 from urllib.parse import urlparse
 
 from . import __version__
-from .engine import Workbench
+from .engine import ARTIFACTS, SCENARIO_ORIGINS, Workbench
 from .models import parse_label_pairs
+
+PROFILE_STR_FIELDS = (
+    "base_url",
+    "source_base_url",
+    "source_path",
+    "source_request_pointer",
+    "source_response_pointer",
+    "api_key_env",
+    "token_env",
+    "source_user_env",
+    "source_password_env",
+)
 
 
 def default_workspace():
@@ -56,7 +68,7 @@ def configure_profile(args, workspace):
         save_config(workspace, config)
         return {"deleted": args.name, "config": str(config_path(workspace)), "remaining": len(profiles)}
     profile = {}
-    for key in ("base_url", "source_base_url", "source_path", "source_request_pointer", "source_response_pointer", "api_key_env", "token_env", "source_user_env", "source_password_env"):
+    for key in PROFILE_STR_FIELDS:
         value = getattr(args, key, None)
         if value is None:
             continue
@@ -198,7 +210,7 @@ def parser():
     scenario = sub.add_parser("scenario", help="Create an immutable test input and explicit checks")
     scenario.add_argument("experiment"); scenario.add_argument("--label", required=True)
     scenario.add_argument("--patch", required=True); scenario.add_argument("--description", required=True)
-    scenario.add_argument("--origin", choices=["synthetic", "source", "real", "derived"], default="synthetic")
+    scenario.add_argument("--origin", choices=list(SCENARIO_ORIGINS), default="synthetic")
     scenario.add_argument("--checks", help="JSON assertions file")
     run = sub.add_parser("run", help="Replay explicit candidate/scenario pairs; returned tools are not executed")
     run.add_argument("experiment"); run.add_argument("--candidate", action="append", dest="candidates", required=True)
@@ -214,7 +226,7 @@ def parser():
     diff = sub.add_parser("diff")
     diff.add_argument("experiment"); diff.add_argument("--base", default="baseline")
     diff.add_argument("--candidate", default="baseline"); diff.add_argument("--scenario", default="original")
-    diff.add_argument("--artifact", choices=["changes", "prompt", "input", "request", "response", "checks", "source", "prompt-files"], default="request")
+    diff.add_argument("--artifact", choices=sorted(ARTIFACTS), default="request")
     review = sub.add_parser("review"); rs = review.add_subparsers(dest="review_action", required=True)
     submit = rs.add_parser("submit"); submit.add_argument("experiment"); submit.add_argument("--file", required=True)
     text = rs.add_parser("text"); text.add_argument("experiment"); text.add_argument("review")
@@ -242,8 +254,8 @@ def parser():
     profile = cs.add_parser("profile", help="Create, update, inspect, or delete a named profile")
     profile.add_argument("name")
     profile.add_argument("--delete", action="store_true", help="Delete this profile")
-    for flag in ("base-url", "source-base-url", "source-path", "source-request-pointer", "source-response-pointer", "api-key-env", "token-env", "source-user-env", "source-password-env"):
-        profile.add_argument("--" + flag)
+    for field in PROFILE_STR_FIELDS:
+        profile.add_argument("--" + field.replace("_", "-"))
     profile.add_argument("--observers-json", help="JSON file containing optional tracking headers and external evidence observers")
     profile.add_argument("--source-fields-json", help="JSON object mapping top-level request field names to source JSON Pointers")
     profiles_cmd = cs.add_parser("profiles", help="List, delete, or prune configured profiles")

@@ -131,7 +131,7 @@ def validate_checks(checks: list | None) -> list:
             if not isinstance(check.get("value"), str) or not check["value"]:
                 raise ValueError("text_contains requires nonempty string value")
         elif kind in {"tool_called", "tool_argument_equals"}:
-            if not isinstance(check.get("name"), str) or not check["name"]:
+            if not isinstance(check.get("name"), str) or not check["name"].strip():
                 raise ValueError(f"{kind} requires a name")
             if kind == "tool_argument_equals":
                 pointer_tokens(check.get("pointer"))
