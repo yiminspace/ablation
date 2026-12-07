@@ -21,8 +21,37 @@ from . import __version__
 from .demo import create_demo
 from .events import UpdateEvents
 from .installation import installation_activity
+from .models import MAX_CALLS, MAX_REPEATS
 from .runner import AgentRunner, workspace_lock
 from .translation import Translation
+
+PUBLIC_PROFILE_FIELDS = (
+    "base_url",
+    "source_base_url",
+    "source_path",
+    "source_request_pointer",
+    "source_response_pointer",
+    "source_fields",
+    "api_key_env",
+    "token_env",
+    "source_user_env",
+    "source_password_env",
+)
+WEB_ASSETS = (
+    "index.html",
+    "favicon.svg",
+    "app.js",
+    "translation.js",
+    "styles.css",
+    "theme.js",
+    "voyage.css",
+    "voyage-toolbar.js",
+    "messages.js",
+    "messages.css",
+    "run-results.js",
+    "bifrost-LICENSE.txt",
+    "bifrost-NOTICE.txt",
+)
 
 ACTIVE = {"queued", "running", "cancelling"}
 WEB = Path(__file__).parent / "web"
@@ -103,10 +132,10 @@ class ReplayJobs:
             if not options.get("candidates") or not options.get("scenarios") or not options.get("profile"):
                 raise ValueError("Select candidates, scenarios and an inference profile")
             repeats = options.get("repeats", 1)
-            if not isinstance(repeats, int) or isinstance(repeats, bool) or not 1 <= repeats <= 10:
-                raise ValueError("repeats must be 1–10")
-            if len(options["candidates"]) * len(options["scenarios"]) * repeats > 30:
-                raise ValueError("A batch may contain at most 30 requests")
+            if not isinstance(repeats, int) or isinstance(repeats, bool) or not 1 <= repeats <= MAX_REPEATS:
+                raise ValueError(f"repeats must be 1–{MAX_REPEATS}")
+            if len(options["candidates"]) * len(options["scenarios"]) * repeats > MAX_CALLS:
+                raise ValueError(f"A batch may contain at most {MAX_CALLS} requests")
         job = {"id": "replay_" + uuid.uuid4().hex[:16], "kind": "replay", "experiment_id": experiment_id,
                "status": "queued", "created_at": now(), "pid": os.getpid(), "options": options}
         lease = installation_activity()
@@ -178,7 +207,7 @@ def public_config(workspace):
     config = read_config(workspace)
     profiles = {}
     for name, raw in config.get("profiles", {}).items():
-        profiles[name] = {key: raw[key] for key in ("base_url", "source_base_url", "source_path", "source_request_pointer", "source_response_pointer", "source_fields", "api_key_env", "token_env", "source_user_env", "source_password_env") if key in raw}
+        profiles[name] = {key: raw[key] for key in PUBLIC_PROFILE_FIELDS if key in raw}
     agent = config.get("agent", {})
     llm = config.get("llm") if isinstance(config.get("llm"), dict) else None
     llm_configured = bool(llm and llm.get("base_url") and llm.get("model"))
@@ -202,7 +231,7 @@ def make_server(workbench, port=0):
     updates = UpdateEvents()
     # Keep the browser bundle paired with the API code loaded by this process.
     assets = {}
-    for name in ("index.html", "favicon.svg", "app.js", "translation.js", "styles.css", "theme.js", "voyage.css", "voyage-toolbar.js", "messages.js", "messages.css", "run-results.js", "bifrost-LICENSE.txt", "bifrost-NOTICE.txt"):
+    for name in WEB_ASSETS:
         asset = WEB / name
         assets["/" + name] = (asset.read_bytes(), (mimetypes.guess_type(asset)[0] or "text/plain") + "; charset=utf-8")
     assets["/"] = assets["/index.html"]

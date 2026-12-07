@@ -249,7 +249,7 @@ class AgentRunner:
                         process.poll()
                         if attempt == 2:
                             raise
-                        time.sleep(0.01)
+                        time.sleep(0.05)
 
             if signal_group(signal.SIGTERM):
                 deadline = time.monotonic() + STOP_GRACE_SECONDS
